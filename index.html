@@ -1142,7 +1142,7 @@ function parseHandoff() {
   if (urlRaw && urlRaw.startsWith('http')) { document.getElementById('sourceUrl').value = urlRaw; populated.push('Source URL'); }
 
   const descMatch = raw.match(/Incident description\s*[:\-]\s*\n([\s\S]+?)(?=\nInstitution names|\nDe-identified|\n─|$)/i);
-  if (descMatch) { document.getElementById('description').value = descMatch[1].trim(); populated.push('Incident description'); onDescriptionInput(); }
+  if (descMatch) { document.getElementById('description').value = descMatch[1].trim(); document.getElementById('description').dataset.autoPopulated = 'false'; populated.push('Incident description'); onDescriptionInput(); }
 
   const instMatch = raw.match(/Institution names[^\n]*\n([\s\S]+?)(?=\n─|$)/i);
   if (instMatch) { const instText = instMatch[1].trim(); if (!/^none/i.test(instText)) { document.getElementById('institutionsList').value = instText; populated.push('Institution names'); } else { populated.push('Institution names (none identified)'); } }
@@ -1165,34 +1165,50 @@ function showParseResult(type, msg) {
 }
 
 
-// ── Auto-populate award description ──────────────────────────────
-function autoPopulateAwardDescription() {
-  const reportType = document.getElementById('reportType').value;
-  if (reportType !== 'Awards & Recognition') return;
-  const agent = selectedAgent || _canonicalAgent;
-  const issuer = currentIssuer();
-  if (!agent || !issuer) return;
+// ── Auto-populate description + de-identified summary by report type ──
+const _AUTO_TEXT_PATTERNS = [
+  /^[\s\S]{1,200} received an award from [\s\S]{1,200}\.$/,
+  /^Marketing by [\s\S]{1,200} implies an official affiliation with your institution\. The agent does not appear on your list of authorised agents\.$/,
+  /^Marketing by an education agent[\s\S]{0,120} implies an official affiliation with institutions it is not authorised to represent\.$/
+];
 
-  const text = issuer.kind === 'aggregator'
-    ? `${agent.agency_name} received an award from ${issuer.name} (agent aggregator).`
-    : `${agent.agency_name} received an award from ${issuer.name}.`;
+function autoPopulateDescription() {
+  const reportType = document.getElementById('reportType').value;
+  const agent = selectedAgent || _canonicalAgent;
+  let descText = null, summaryText = null;
+
+  if (reportType === 'Awards & Recognition') {
+    const issuer = currentIssuer();
+    if (!agent || !issuer) return;
+    descText = summaryText = issuer.kind === 'aggregator'
+      ? `${agent.agency_name} received an award from ${issuer.name} (agent aggregator).`
+      : `${agent.agency_name} received an award from ${issuer.name}.`;
+  } else if (reportType === 'Implied Affiliation') {
+    if (!agent) return;
+    const country = (agent.country || '').trim();
+    descText = `Marketing by ${agent.agency_name}${country ? ` (${country})` : ''} implies an official affiliation with your institution. The agent does not appear on your list of authorised agents.`;
+    summaryText = `Marketing by an education agent${country ? ` based in ${country}` : ''} implies an official affiliation with institutions it is not authorised to represent.`;
+  }
+
   // Overwrite only if the box is empty or still holds auto-text (ours, or left over
   // from a browser form restore / earlier selection). Anything hand-written is kept.
+  // Report types with no template clear any leftover auto-text.
   const isAutoText = el => !el.value.trim() || el.dataset.autoPopulated === 'true' ||
-    /^[\s\S]{1,200} received an award from [\s\S]{1,200}\.$/.test(el.value.trim());
+    _AUTO_TEXT_PATTERNS.some(re => re.test(el.value.trim()));
 
   const descEl = document.getElementById('description');
   const summaryEl = document.getElementById('deidentifiedSummary');
   if (isAutoText(descEl)) {
-    descEl.value = text;
-    descEl.dataset.autoPopulated = 'true';
+    descEl.value = descText || '';
+    descEl.dataset.autoPopulated = descText ? 'true' : 'false';
     onDescriptionInput();
   }
   if (isAutoText(summaryEl)) {
-    summaryEl.value = text;
-    summaryEl.dataset.autoPopulated = 'true';
+    summaryEl.value = summaryText || '';
+    summaryEl.dataset.autoPopulated = summaryText ? 'true' : 'false';
   }
 }
+const autoPopulateAwardDescription = autoPopulateDescription;
 
 // Typing in either box hands it back to the user, so later picks don't overwrite it.
 ['description', 'deidentifiedSummary'].forEach(id => {
@@ -1208,7 +1224,8 @@ function toggleAwardsPanel() {
   const isAward = document.getElementById('reportType').value === 'Awards & Recognition';
   document.getElementById('awardsPanel').classList.toggle('visible', isAward);
   document.getElementById('sourceUrlField').style.display = isAward ? 'none' : '';
-  if (isAward) { checkAwardDuplicates(); autoPopulateAwardDescription(); } else document.getElementById('dupPanel').style.display = 'none';
+  if (isAward) checkAwardDuplicates(); else document.getElementById('dupPanel').style.display = 'none';
+  autoPopulateDescription();
   document.getElementById('instLinkageNotice').classList.toggle('visible', isAward);
   // Hide email protocol banner for awards — client institutions notified via ticker automatically
   document.getElementById('emailProtocolBanner').style.display = isAward ? 'none' : '';
@@ -1671,7 +1688,7 @@ function selectAgent(agent) {
   document.getElementById('branchCity').value = '';
   document.getElementById('branchMatchCard').style.display = 'none';
   clearStatus('branchStatus');
-  if (currentIssuer()) autoPopulateAwardDescription();
+  autoPopulateDescription();
   // If agent is already a named branch, skip the branch panel entirely
   if (agent.canonical_agent_id) {
     document.getElementById('branchPanel').style.display = 'none';
@@ -1686,8 +1703,8 @@ function selectAgent(agent) {
 
 function resolveAgent(agent) {
   selectedAgent = agent;
-  // Trigger auto-populate if issuing institution already selected
-  if (currentIssuer()) autoPopulateAwardDescription();
+  // Auto-populate description/summary for the current report type
+  autoPopulateDescription();
   document.getElementById('agentCardName').textContent = agent.agency_name;
   document.getElementById('agentCardMeta').textContent = [agent.jurisdiction, agent.country].filter(Boolean).join(' · ') + (agent.risk_score != null ? ' · Score: ' + agent.risk_score : '');
   document.getElementById('agentCardTier').textContent = agent.risk_tier || 'Unknown';
@@ -2341,6 +2358,7 @@ async function generateInlineSummary() {
     if (!res.ok) { const e = await res.json(); throw new Error(e.error || res.statusText); }
     const data = await res.json();
     document.getElementById('deidentifiedSummary').value = data.summary || '';
+    document.getElementById('deidentifiedSummary').dataset.autoPopulated = 'false';
     document.getElementById('summaryGenerateStatus').textContent = '✓ Draft generated — please review and edit before submitting.';
     document.getElementById('summaryGenerateStatus').style.color = '#15803d';
   } catch(e) { document.getElementById('summaryGenerateStatus').textContent = '✗ Generation failed: ' + e.message; document.getElementById('summaryGenerateStatus').style.color = '#b91c1c'; }
