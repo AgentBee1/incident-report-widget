@@ -776,6 +776,7 @@ async function submitAuth() {
           <option>Data Analysis</option>
           <option>Incentivisation</option>
           <option>Individual Report</option>
+          <option>Implied Affiliation</option>
           <option>Awards &amp; Recognition</option>
           <option>Market Intelligence</option>
           <option>Privacy Flag</option>
@@ -1057,6 +1058,7 @@ document.getElementById('incidentDate').value = new Date().toISOString().split('
 // ── Handoff card parser ──────────────────────────────────────────
 
 const REPORT_TYPE_MAP = [
+  { keys: ['implied affiliation', 'affiliation'], value: 'Implied Affiliation' },
   { keys: ['document fraud', 'fraud'], value: 'Incident Report' },
   { keys: ['incident'], value: 'Incident Report' },
   { keys: ['aggregator'], value: 'Aggregator Report' },
@@ -2889,6 +2891,7 @@ function updateTickerPreview() {
     'Aggregator Report':    { prefix: 'Aggregator report —',   icon: '📋' },
     'Individual Report':    { prefix: 'Individual report —',   icon: '📋' },
     'Privacy Flag':         { prefix: 'Privacy flag —',        icon: '🔒' },
+    'Implied Affiliation':  { prefix: 'Implied affiliation —', icon: '🔗' },
     'Incident Report':      { prefix: 'New incident report —', icon: '⚠️' },
   };
   const meta = REPORT_TYPE_META[reportType] || { prefix: 'New incident report —', icon: '⚠️' };
