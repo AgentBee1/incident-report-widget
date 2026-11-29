@@ -158,6 +158,19 @@
     .review-actions button { border: 1px solid #e5e7eb; background: #fff; border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer; font-family: inherit; }
     .review-actions .ok { border-color: #bbf7d0; color: #15803d; }
     .review-actions .no { color: #9ca3af; }
+    .review-row.compact { padding: 5px 14px; }
+    .review-row.removed { opacity: 0.45; }
+    .review-row.linked .review-pasted { color: #374151; }
+    .review-choice { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .linked-tag { font-size: 10px; font-weight: 600; border-radius: 4px; padding: 2px 6px; white-space: nowrap; }
+    .linked-tag.auth { background: #dcfce7; color: #166534; }
+    .linked-tag.risk { background: #fee2e2; color: #991b1b; }
+    .review-panel.group-matched { border-color: #e5e7eb; background: #f9fafb; }
+    .review-panel.group-matched .review-head { color: #374151; border-bottom-color: #e5e7eb; }
+    .review-panel.group-none { border-color: #e5e7eb; background: #f9fafb; }
+    .review-panel.group-none .review-head { color: #4b5563; border-bottom-color: #e5e7eb; }
+    .review-panel.group-likely { border-color: #bbf7d0; background: #f0fdf4; }
+    .review-panel.group-likely .review-head { color: #166534; border-bottom-color: #bbf7d0; }
     .unknown-panel { margin-top: 10px; font-size: 12px; color: #6b7280; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .unknown-panel button { background: #fff; border: 1px solid #d1d5db; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; font-family: inherit; color: #374151; }
 
@@ -958,7 +971,7 @@ async function submitAuth() {
       <div class="legend">
         <div class="legend-item"><span class="dot green"></span> Authorised — Your Agents widget</div>
         <div class="legend-item"><span class="dot red"></span> Not authorised — Risk Radar widget</div>
-        <div class="legend-item"><span class="dot amber"></span> Needs your decision</div>
+        <div class="legend-item"><span class="dot amber"></span> Waiting for you — not linked yet</div>
         <div class="legend-item"><span class="dot grey"></span> Institution not found</div>
       </div>
       <div style="margin-top:14px;position:relative;">
@@ -1069,7 +1082,7 @@ function currentIssuer() {
   if (_issuerMode === 'aggregator') return _issuingAgent ? { kind: 'aggregator', id: _issuingAgent.id, name: _issuingAgent.agency_name } : null;
   return _issuingInstitution ? { kind: 'institution', id: _issuingInstitution.id, name: _issuingInstitution.name } : null;
 }
-let analysisResults = { authorised: [], risk: [], unknown: [], review: [] };
+let analysisResults = { authorised: [], risk: [], unknown: [], rows: [] };
 let submittedIncidentId = null;
 let searchTimeout = null;
 
@@ -2030,11 +2043,16 @@ function applyAwardNotifyLabels() {
 }
 
 // ── Analyse institutions ─────────────────────────────────────────
-// One server-side call (match_institutions) scores every pasted name: alias / exact go straight
-// in; likely / ambiguous wait in the review panel; none goes to "not found". Accepted review picks
-// are saved as aliases so the same text matches exactly next time.
+// One review list for every pasted name, grouped Check → Not found → Likely → Matched.
+// Matched rows are linked straight away; Check/Likely rows are linked once accepted.
+// Any row's institution can be changed from its dropdown. Accepted or changed picks are
+// saved as aliases (confirm_institution_alias) so the same text matches exactly next time.
+// analysisResults.authorised / .risk (used by submit and the contact panel) are rebuilt
+// from the linked rows by syncLinked().
 const NON_CLIENT_STATUSES = ['Cold', 'Warm', 'Former Client', 'Trial Over', 'Unsubscribed', null];
-let _showMatchedTags = false;
+let _instDetails = {};      // institution id -> details
+let _authorisedIds = new Set();
+let _agentFamilyIds = [];
 
 function escHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
@@ -2047,49 +2065,48 @@ async function sbRpc(fn, body) {
   return data;
 }
 
-async function fetchInstitutionsById(ids) {
-  if (!ids.length) return {};
-  const out = {};
-  for (let i = 0; i < ids.length; i += 80) {
-    const chunk = ids.slice(i, i + 80);
+async function loadInstitutionDetails(ids) {
+  const need = [...new Set(ids)].filter(id => id && !_instDetails[id]);
+  for (let i = 0; i < need.length; i += 80) {
+    const chunk = need.slice(i, i + 80);
     const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?id=in.(${chunk.join(',')})&select=id,name,contact_email,salutation,status,is_client`);
     if (!res.ok) throw new Error(`Could not load institution details (${res.status})`);
-    (await res.json()).forEach(r => { out[r.id] = r; });
+    (await res.json()).forEach(r => { _instDetails[r.id] = r; });
   }
-  return out;
 }
 
-function agentFamilyIds() {
-  return _agentFamilyIds || [];
-}
-let _agentFamilyIds = null;
-
-async function loadAgentFamily() {
+async function loadAgentContext() {
   const canonicalId = selectedAgent.canonical_agent_id || selectedAgent.id;
   const ids = new Set([selectedAgent.id, canonicalId]);
-  const res = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?canonical_agent_id=eq.${canonicalId}&select=id`);
-  if (!res.ok) throw new Error(`Could not load agent family (${res.status})`);
-  (await res.json() || []).forEach(a => ids.add(a.id));
+  const fam = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?canonical_agent_id=eq.${canonicalId}&select=id`);
+  if (!fam.ok) throw new Error(`Could not load agent family (${fam.status})`);
+  (await fam.json() || []).forEach(a => ids.add(a.id));
   _agentFamilyIds = [...ids];
-  return _agentFamilyIds;
+  const links = await sbFetch(`${SUPABASE_URL}/rest/v1/institution_agent_links?agent_id=in.(${_agentFamilyIds.join(',')})&link_type=eq.authorised&select=institution_id&limit=5000`);
+  if (!links.ok) throw new Error(`Could not load authorisations (${links.status})`);
+  _authorisedIds = new Set((await links.json() || []).map(l => l.institution_id));
 }
 
-async function isAuthorisedFor(institutionId) {
-  const fam = agentFamilyIds();
-  if (!fam.length) return false;
-  const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institution_agent_links?agent_id=in.(${fam.join(',')})&institution_id=eq.${institutionId}&link_type=eq.authorised&select=agent_id&limit=1`);
-  if (!res.ok) throw new Error(`Authorisation check failed (${res.status})`);
-  const d = await res.json();
-  return !!(d && d.length);
-}
-
-function makeEntry(pasted, inst, extra = {}) {
+function makeEntry(pasted, inst) {
   return { name: pasted, institutionId: inst.id, institutionName: inst.name, contact_email: inst.contact_email,
     salutation: inst.salutation, status: inst.status, is_client: inst.is_client,
-    isNonClient: !inst.is_client || NON_CLIENT_STATUSES.includes(inst.status), ...extra };
+    isNonClient: !inst.is_client || NON_CLIENT_STATUSES.includes(inst.status) };
 }
 
-function alreadyLinked(id) { return [...analysisResults.authorised, ...analysisResults.risk].some(i => i.institutionId === id); }
+// Rebuild authorised / risk / unknown from the rows (one entry per institution).
+function syncLinked() {
+  const R = analysisResults, seen = new Set();
+  R.authorised = []; R.risk = [];
+  for (const row of R.rows) {
+    if (row.state !== 'linked' || !row.selected || seen.has(row.selected)) continue;
+    seen.add(row.selected);
+    const inst = _instDetails[row.selected] || { id: row.selected, name: (row.options.find(o => o.id === row.selected) || {}).name };
+    (_authorisedIds.has(row.selected) ? R.authorised : R.risk).push(makeEntry(row.input, inst));
+  }
+  R.unknown = R.rows.filter(r => r.group === 'none' && r.state !== 'removed' && !r.selected).map(r => ({ name: r.input }));
+}
+
+function refreshInst() { syncLinked(); renderInstTags(); renderMissingPanel(); updatePreview(); }
 
 async function analyseInstitutions() {
   if (!selectedAgent) { setStatus('instStatus', 'error', 'Please select an agent first.'); return; }
@@ -2100,35 +2117,25 @@ async function analyseInstitutions() {
   btn.disabled = true; document.getElementById('analyseBtnIcon').textContent = '…';
   setStatus('instStatus', 'info', `Matching ${names.length} institution(s)…`);
   try {
-    await loadAgentFamily();
+    await loadAgentContext();
     // Batches of 40 keep each call well under the database's 8-second statement limit.
     const BATCH = 40, batches = [];
     for (let i = 0; i < names.length; i += BATCH) batches.push(names.slice(i, i + BATCH));
-    const rows = (await Promise.all(batches.map(b => sbRpc('match_institutions', { p_names: b, p_agent_id: selectedAgent.id })))).flat();
-    const details = await fetchInstitutionsById([...new Set(rows.filter(r => r.institution_id).map(r => r.institution_id))]);
-    const results = { authorised: [], risk: [], unknown: [], review: [] };
-    const seen = new Set();
-    for (const r of rows) {
-      if (r.confidence === 'none' || !r.institution_id) { results.unknown.push({ name: r.input }); continue; }
-      if (r.confidence === 'alias' || r.confidence === 'exact') {
-        if (seen.has(r.institution_id)) continue;
-        seen.add(r.institution_id);
-        const inst = details[r.institution_id] || { id: r.institution_id, name: r.institution_name };
-        const entry = makeEntry(r.input, inst, { duplicates: r.duplicate_records || 0 });
-        (r.is_authorised ? results.authorised : results.risk).push(entry);
-      } else {
-        const options = [{ id: r.institution_id, name: r.institution_name, score: Number(r.score) },
-          ...(r.alternatives || []).map(a => ({ id: a.id, name: a.name, score: Number(a.score) }))];
-        results.review.push({ input: r.input, confidence: r.confidence, options, selected: r.institution_id, duplicates: r.duplicate_records || 0 });
-      }
-    }
-    analysisResults = results;
-    _showMatchedTags = false;
-    renderInstTags();
+    const res = (await Promise.all(batches.map(b => sbRpc('match_institutions', { p_names: b, p_agent_id: selectedAgent.id })))).flat();
+    const rows = res.map(r => {
+      const options = r.institution_id ? [{ id: r.institution_id, name: r.institution_name, score: Number(r.score) }] : [];
+      (r.alternatives || []).forEach(a => { if (!options.some(o => o.id === a.id)) options.push({ id: a.id, name: a.name, score: Number(a.score) }); });
+      const group = (r.confidence === 'alias' || r.confidence === 'exact') ? 'matched'
+        : r.confidence === 'likely' ? 'likely' : r.confidence === 'ambiguous' ? 'check' : 'none';
+      return { input: r.input, group, confidence: r.confidence, options, selected: r.institution_id || null,
+        original: r.institution_id || null, state: group === 'matched' ? 'linked' : 'pending', duplicates: r.duplicate_records || 0 };
+    });
+    await loadInstitutionDetails(rows.flatMap(r => r.options.map(o => o.id)));
+    analysisResults = { authorised: [], risk: [], unknown: [], rows };
+    refreshInst();
     document.getElementById('instResults').style.display = 'block';
-    renderMissingPanel();
-    const _mc = [...results.authorised, ...results.risk].filter(i => !i.contact_email || !i.salutation || !i.status).length;
-    setStatus('instStatus', 'success', `Done — ${results.authorised.length} authorised · ${results.risk.length} risk radar · ${results.review.length} to review · ${results.unknown.length} not found.${_mc ? ' · ⚠️ ' + _mc + ' missing contact data.' : ''}`);
+    const c = g => rows.filter(r => r.group === g).length;
+    setStatus('instStatus', 'success', `Done — ${c('check')} to check · ${c('none')} not found · ${c('likely')} likely · ${c('matched')} matched.`);
   } catch (e) {
     setStatus('instStatus', 'error', `Matching failed: ${e.message || e}. Nothing was changed — try again.`);
   } finally {
@@ -2137,59 +2144,54 @@ async function analyseInstitutions() {
   }
 }
 
-async function acceptReview(idx) {
-  const item = analysisResults.review[idx];
-  if (!item) return;
-  const id = item.selected;
-  try {
-    if (!alreadyLinked(id)) {
-      const inst = (await fetchInstitutionsById([id]))[id];
-      if (!inst) throw new Error('Institution not found');
-      const entry = makeEntry(item.input, inst);
-      ((await isAuthorisedFor(id)) ? analysisResults.authorised : analysisResults.risk).push(entry);
-    }
-    await sbRpc('confirm_institution_alias', { p_raw: item.input, p_institution_id: id });
-    analysisResults.review.splice(idx, 1);
-  } catch (e) {
-    setStatus('instStatus', 'error', `Could not accept "${item.input}": ${e.message || e}`);
-  }
-  renderInstTags(); renderMissingPanel(); updatePreview();
+async function saveAlias(row) {
+  try { await sbRpc('confirm_institution_alias', { p_raw: row.input, p_institution_id: row.selected }); }
+  catch (e) { setStatus('instStatus', 'error', `Linked, but could not remember "${row.input}": ${e.message || e}`); }
+}
+
+async function acceptRow(row) {
+  if (!row.selected) return;
+  row.state = 'linked';
+  refreshInst();
+  if (row.selected !== row.original || row.group !== 'matched') await saveAlias(row);
+}
+
+async function changeRow(row, id) {
+  row.selected = id;
+  if (row.state === 'linked') { refreshInst(); await saveAlias(row); }
+  else renderInstTags();
 }
 
 async function acceptAllLikely() {
-  const likely = analysisResults.review.filter(r => r.confidence === 'likely');
-  for (const r of likely) {
-    const idx = analysisResults.review.indexOf(r);
-    if (idx >= 0) await acceptReview(idx);
-  }
+  const rows = analysisResults.rows.filter(r => r.group === 'likely' && r.state === 'pending' && r.selected);
+  rows.forEach(r => { r.state = 'linked'; });
+  refreshInst();
+  for (const r of rows) await saveAlias(r);
 }
 
-async function createUnknown(idx) {
-  const item = analysisResults.unknown[idx];
-  if (!item) return;
+async function createRow(row) {
   try {
     const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?select=id,name,contact_email,salutation,status,is_client`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
-      body: JSON.stringify({ name: item.name }),
+      body: JSON.stringify({ name: row.input }),
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data || !data[0]) throw new Error((data && data.message) || `HTTP ${res.status}`);
-    analysisResults.risk.push(makeEntry(item.name, data[0]));
-    analysisResults.unknown.splice(idx, 1);
+    const inst = data[0];
+    _instDetails[inst.id] = inst;
+    row.options.unshift({ id: inst.id, name: inst.name, score: 1 });
+    row.selected = inst.id; row.original = inst.id; row.state = 'linked'; row.created = true;
   } catch (e) {
-    setStatus('instStatus', 'error', `Could not create "${item.name}": ${e.message || e}`);
+    setStatus('instStatus', 'error', `Could not create "${row.input}": ${e.message || e}`);
   }
-  renderInstTags(); renderMissingPanel(); updatePreview();
+  refreshInst();
 }
 
 async function createAllUnknown() {
-  if (!analysisResults.unknown.length) return;
-  if (!confirm(`Create ${analysisResults.unknown.length} new institution record(s)? Country and contact details can be filled in afterwards.`)) return;
-  while (analysisResults.unknown.length) {
-    const before = analysisResults.unknown.length;
-    await createUnknown(0);
-    if (analysisResults.unknown.length === before) break; // stop on error
-  }
+  const rows = analysisResults.rows.filter(r => r.group === 'none' && r.state === 'pending' && !r.selected);
+  if (!rows.length) return;
+  if (!confirm(`Create ${rows.length} new institution record(s)? Country and contact details can be filled in afterwards.`)) return;
+  for (const r of rows) { await createRow(r); if (!r.created) break; }
 }
 
 function markFilled(el) { el.classList.toggle('filled', el.value.trim() !== ''); }
@@ -2755,7 +2757,7 @@ function _resetAwardFields() {
 }
 
 function resetFormSilent() {
-  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [], review: [] }; submittedIncidentId = null;
+  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [], rows: [] }; submittedIncidentId = null;
   agentInput.value = ''; _canonicalAgent = null;
   const matchList = document.getElementById('agentMatchList'); if (matchList) matchList.style.display = 'none';
   document.getElementById('branchPanel').style.display = 'none';
@@ -2804,7 +2806,7 @@ function resetFormSilent() {
 
 function resetForm() {
   if (!confirm('Reset the form?')) return;
-  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [], review: [] }; submittedIncidentId = null;
+  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [], rows: [] }; submittedIncidentId = null;
   agentInput.value = ''; _canonicalAgent = null;
   const matchList = document.getElementById('agentMatchList'); if (matchList) matchList.style.display = 'none';
   document.getElementById('branchPanel').style.display = 'none';
@@ -2935,65 +2937,65 @@ function initAccredDropdown() {
 // ── Institution tag rendering ────────────────────────────────────
 function renderInstTags() {
   const R = analysisResults;
-  R.review = R.review || [];
-  const matched = R.authorised.length + R.risk.length;
+  R.rows = R.rows || [];
   const summary = document.getElementById('instMatchSummary');
-  const showTags = _showMatchedTags || matched <= 20 || !R.review.length;
-  summary.innerHTML = matched
-    ? `<span><span class="dot green" style="display:inline-block;"></span> ${R.authorised.length} authorised · <span class="dot red" style="display:inline-block;"></span> ${R.risk.length} risk radar</span>
-       ${matched > 20 && R.review.length ? `<button id="toggleMatchedBtn">${showTags ? 'Hide' : 'Show'} ${matched} matched</button>` : ''}`
-    : '';
-  const tb = document.getElementById('toggleMatchedBtn');
-  if (tb) tb.addEventListener('click', () => { _showMatchedTags = !showTags; renderInstTags(); });
+  summary.innerHTML = `<span><span class="dot green" style="display:inline-block;"></span> ${R.authorised.length} authorised · <span class="dot red" style="display:inline-block;"></span> ${R.risk.length} risk radar linked</span>`;
+  document.getElementById('instTags').innerHTML = '';
+  document.getElementById('instUnknownActions').innerHTML = '';
 
-  const dup = i => i.duplicates ? `<span class="dup-badge" title="${i.duplicates + 1} records share this name — worth merging">${i.duplicates + 1} records</span>` : '';
-  const pasted = i => (i.name && i.name !== i.institutionName) ? ` title="Pasted: ${escHtml(i.name)}"` : '';
-  const container = document.getElementById('instTags');
-  container.innerHTML = [
-    ...(showTags ? R.authorised.map((i, idx) =>
-      `<span class="inst-tag auth"${pasted(i)} style="padding-right:6px;"><span class="dot green"></span>${escHtml(i.institutionName)}${dup(i)}<button data-remove-auth="${idx}" title="Remove" style="background:none;border:none;color:#86efac;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`) : []),
-    ...(showTags ? R.risk.map((i, idx) =>
-      `<span class="inst-tag risk"${pasted(i)} style="padding-right:6px;"><span class="dot red"></span>${escHtml(i.institutionName)}${dup(i)}<button data-remove-risk="${idx}" title="Remove" style="background:none;border:none;color:#fca5a5;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`) : []),
-    ...R.unknown.map((i, idx) =>
-      `<span class="inst-tag unknown" style="padding-right:6px;"><span class="dot grey"></span>${escHtml(i.name)}<button data-create-unknown="${idx}" title="Create this institution" style="background:none;border:none;color:#2563eb;cursor:pointer;font-size:11px;font-weight:600;padding:0 0 0 6px;font-family:inherit;">＋ Create</button><button data-remove-unknown="${idx}" title="Remove" style="background:none;border:none;color:#d1d5db;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`),
-  ].join('');
-  container.querySelectorAll('[data-remove-auth]').forEach(btn => btn.addEventListener('click', () => { R.authorised.splice(parseInt(btn.getAttribute('data-remove-auth')), 1); renderInstTags(); renderMissingPanel(); updatePreview(); }));
-  container.querySelectorAll('[data-remove-risk]').forEach(btn => btn.addEventListener('click', () => { R.risk.splice(parseInt(btn.getAttribute('data-remove-risk')), 1); renderInstTags(); renderMissingPanel(); updatePreview(); }));
-  container.querySelectorAll('[data-remove-unknown]').forEach(btn => btn.addEventListener('click', () => { R.unknown.splice(parseInt(btn.getAttribute('data-remove-unknown')), 1); renderInstTags(); updatePreview(); }));
-  container.querySelectorAll('[data-create-unknown]').forEach(btn => btn.addEventListener('click', () => { btn.disabled = true; createUnknown(parseInt(btn.getAttribute('data-create-unknown'))); }));
-
-  const ua = document.getElementById('instUnknownActions');
-  ua.innerHTML = R.unknown.length > 1
-    ? `<div class="unknown-panel">${R.unknown.length} not found <button id="createAllUnknownBtn">＋ Create all ${R.unknown.length}</button></div>` : '';
-  const cab = document.getElementById('createAllUnknownBtn');
-  if (cab) cab.addEventListener('click', () => { cab.disabled = true; createAllUnknown(); });
+  const groups = [
+    { key: 'check',   title: 'Check',     cls: 'ambiguous', note: 'pick the right institution, then ✓' },
+    { key: 'none',    title: 'Not found', cls: 'none',      note: 'create it, pick one, or leave it out' },
+    { key: 'likely',  title: 'Likely',    cls: 'likely',    note: 'probably right — ✓ to link' },
+    { key: 'matched', title: 'Matched',   cls: 'matched',   note: 'linked — change the dropdown if wrong' },
+  ];
+  const idx = new Map(R.rows.map((r, i) => [r, i]));
+  const rowHtml = r => {
+    const i = idx.get(r);
+    const linked = r.state === 'linked', removed = r.state === 'removed';
+    const auth = r.selected && _authorisedIds.has(r.selected);
+    const dot = removed ? 'grey' : linked ? (auth ? 'green' : 'red') : 'amber';
+    const dup = r.duplicates && r.selected === r.original ? `<span class="dup-badge" title="${r.duplicates + 1} records share this name — worth merging">${r.duplicates + 1} records</span>` : '';
+    const opts = r.options.map(o => `<option value="${o.id}"${o.id === r.selected ? ' selected' : ''}>${escHtml(o.name)}${r.group === 'matched' && o.id === r.original ? '' : ` (${Math.round(o.score * 100)}%)`}</option>`).join('');
+    const select = r.options.length
+      ? `<select data-row-select="${i}"${removed ? ' disabled' : ''}>${r.selected ? '' : '<option value="" selected>— choose —</option>'}${opts}</select>`
+      : `<span style="color:#9ca3af;">No candidates</span>`;
+    let actions = '';
+    if (removed) actions = `<button data-row-undo="${i}" title="Put back">↺</button>`;
+    else if (linked) actions = `<span class="linked-tag ${auth ? 'auth' : 'risk'}">${auth ? 'Authorised' : 'Risk Radar'}</span><button class="no" data-row-remove="${i}" title="Leave out">✕</button>`;
+    else actions = `${r.selected ? `<button class="ok" data-row-accept="${i}" title="Link this institution">✓</button>` : ''}${r.group === 'none' && !r.selected ? `<button data-row-create="${i}" title="Create a new institution with this name">＋ Create</button>` : ''}<button class="no" data-row-remove="${i}" title="Leave out">✕</button>`;
+    return `<div class="review-row ${r.state}${r.group === 'matched' ? ' compact' : ''}">
+      <div class="review-pasted" title="${escHtml(r.input)}"><span class="dot ${dot}" style="display:inline-block;margin-right:6px;"></span>${escHtml(r.input)}</div>
+      <div class="review-choice">${select}${dup}</div>
+      <div class="review-actions">${actions}</div>
+    </div>`;
+  };
 
   const rv = document.getElementById('instReview');
-  if (!R.review.length) { rv.innerHTML = ''; return; }
-  const nLikely = R.review.filter(r => r.confidence === 'likely').length;
-  rv.innerHTML = `<div class="review-panel">
-    <div class="review-head"><span><span class="dot amber" style="display:inline-block;"></span> ${R.review.length} to review — not linked until you accept</span>
-      ${nLikely ? `<button id="acceptAllLikelyBtn">✓ Accept all ${nLikely} likely</button>` : ''}</div>
-    ${R.review.map((r, idx) => `
-      <div class="review-row">
-        <div class="review-pasted" title="${escHtml(r.input)}"><span class="conf ${r.confidence}">${r.confidence === 'likely' ? 'Likely' : 'Check'}</span>${escHtml(r.input)}</div>
-        <select data-review-select="${idx}">
-          ${r.options.map(o => `<option value="${o.id}"${o.id === r.selected ? ' selected' : ''}>${escHtml(o.name)} (${Math.round(o.score * 100)}%)</option>`).join('')}
-        </select>
-        <div class="review-actions">
-          <button class="ok" data-review-accept="${idx}" title="Accept and remember this match">✓</button>
-          <button class="no" data-review-skip="${idx}" title="Skip — none of these">✕</button>
-        </div>
-      </div>`).join('')}
-  </div>`;
-  rv.querySelectorAll('[data-review-select]').forEach(sel => sel.addEventListener('change', () => { R.review[parseInt(sel.getAttribute('data-review-select'))].selected = sel.value; }));
-  rv.querySelectorAll('[data-review-accept]').forEach(btn => btn.addEventListener('click', () => { btn.disabled = true; acceptReview(parseInt(btn.getAttribute('data-review-accept'))); }));
-  rv.querySelectorAll('[data-review-skip]').forEach(btn => btn.addEventListener('click', () => {
-    const i = parseInt(btn.getAttribute('data-review-skip'));
-    R.unknown.push({ name: R.review[i].input }); R.review.splice(i, 1); renderInstTags(); updatePreview();
-  }));
+  if (!R.rows.length) { rv.innerHTML = ''; return; }
+  rv.innerHTML = groups.map(g => {
+    const rows = R.rows.filter(r => r.group === g.key);
+    if (!rows.length) return '';
+    const pending = rows.filter(r => r.state === 'pending').length;
+    let btn = '';
+    if (g.key === 'likely' && rows.some(r => r.state === 'pending' && r.selected)) btn = `<button id="acceptAllLikelyBtn">✓ Accept all ${rows.filter(r => r.state === 'pending' && r.selected).length}</button>`;
+    if (g.key === 'none' && rows.filter(r => r.state === 'pending' && !r.selected).length > 1) btn = `<button id="createAllUnknownBtn">＋ Create all ${rows.filter(r => r.state === 'pending' && !r.selected).length}</button>`;
+    return `<div class="review-panel group-${g.cls}">
+      <div class="review-head"><span>${g.title} (${rows.length})${pending && g.key !== 'matched' ? ` · ${pending} waiting` : ''} <span style="font-weight:400;opacity:0.8;">— ${g.note}</span></span>${btn}</div>
+      ${rows.map(rowHtml).join('')}
+    </div>`;
+  }).join('');
+
+  const rowAt = el => R.rows[parseInt(el.getAttribute(Object.keys(el.dataset).map(k => 'data-' + k.replace(/[A-Z]/g, m => '-' + m.toLowerCase()))[0]))];
+  rv.querySelectorAll('[data-row-select]').forEach(el => el.addEventListener('change', () => { if (el.value) changeRow(rowAt(el), el.value); }));
+  rv.querySelectorAll('[data-row-accept]').forEach(el => el.addEventListener('click', () => { el.disabled = true; acceptRow(rowAt(el)); }));
+  rv.querySelectorAll('[data-row-remove]').forEach(el => el.addEventListener('click', () => { rowAt(el).state = 'removed'; refreshInst(); }));
+  rv.querySelectorAll('[data-row-undo]').forEach(el => el.addEventListener('click', () => { const r = rowAt(el); r.state = r.group === 'matched' ? 'linked' : 'pending'; refreshInst(); }));
+  rv.querySelectorAll('[data-row-create]').forEach(el => el.addEventListener('click', () => { el.disabled = true; createRow(rowAt(el)); }));
   const aal = document.getElementById('acceptAllLikelyBtn');
   if (aal) aal.addEventListener('click', () => { aal.disabled = true; acceptAllLikely(); });
+  const cab = document.getElementById('createAllUnknownBtn');
+  if (cab) cab.addEventListener('click', () => { cab.disabled = true; createAllUnknown(); });
 }
 
 // ── Missing data panel ───────────────────────────────────────────
@@ -3071,20 +3073,13 @@ function initInstManualAdd() {
     if (!inst) return;
     const alreadyIn = [...analysisResults.authorised, ...analysisResults.risk].some(i => i.institutionId === inst.id);
     if (alreadyIn) { input.value = ''; drop.style.display = 'none'; return; }
-    const NON_CLIENT_STATUSES = ['Cold', 'Warm', 'Former Client', 'Trial Over', 'Unsubscribed', null];
-    const canonicalId = selectedAgent ? (selectedAgent.canonical_agent_id || selectedAgent.id) : null;
-    let isAuthorised = false;
-    if (canonicalId) {
-      const familyRes = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?canonical_agent_id=eq.${canonicalId}&select=id`);
-      const familyData = await familyRes.json();
-      const agentIds = new Set([selectedAgent.id, canonicalId]);
-      (familyData || []).forEach(a => agentIds.add(a.id));
-      const linkRes = await sbFetch(`${SUPABASE_URL}/rest/v1/institution_agent_links?agent_id=in.(${[...agentIds].join(',')})&institution_id=eq.${inst.id}&link_type=eq.authorised&select=agent_id&limit=1`);
-      const linkData = await linkRes.json();
-      if (linkData && linkData.length) isAuthorised = true;
-    }
-    const entry = { name: inst.name, institutionId: inst.id, institutionName: inst.name, contact_email: inst.contact_email, salutation: inst.salutation, status: inst.status, is_client: inst.is_client, isNonClient: !inst.is_client || NON_CLIENT_STATUSES.includes(inst.status) };
-    if (isAuthorised) analysisResults.authorised.push(entry); else analysisResults.risk.push(entry);
+    _instDetails[inst.id] = inst;
+    if (selectedAgent && !_agentFamilyIds.length) { try { await loadAgentContext(); } catch (e) {} }
+    analysisResults.rows = analysisResults.rows || [];
+    analysisResults.rows.push({ input: inst.name, group: 'matched', confidence: 'manual', options: [{ id: inst.id, name: inst.name, score: 1 }],
+      selected: inst.id, original: inst.id, state: 'linked', duplicates: 0 });
+    document.getElementById('instResults').style.display = 'block';
+    syncLinked();
     renderInstTags(); renderMissingPanel(); updatePreview();
     input.value = ''; drop.style.display = 'none';
   });
