@@ -2101,7 +2101,10 @@ async function analyseInstitutions() {
   setStatus('instStatus', 'info', `Matching ${names.length} institution(s)…`);
   try {
     await loadAgentFamily();
-    const rows = await sbRpc('match_institutions', { p_names: names, p_agent_id: selectedAgent.id });
+    // Batches of 40 keep each call well under the database's 8-second statement limit.
+    const BATCH = 40, batches = [];
+    for (let i = 0; i < names.length; i += BATCH) batches.push(names.slice(i, i + BATCH));
+    const rows = (await Promise.all(batches.map(b => sbRpc('match_institutions', { p_names: b, p_agent_id: selectedAgent.id })))).flat();
     const details = await fetchInstitutionsById([...new Set(rows.filter(r => r.institution_id).map(r => r.institution_id))]);
     const results = { authorised: [], risk: [], unknown: [], review: [] };
     const seen = new Set();

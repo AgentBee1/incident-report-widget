@@ -148,3 +148,11 @@ revoke execute on function public.match_institutions(text[], uuid) from public, 
 revoke execute on function public.confirm_institution_alias(text, uuid) from public, anon, authenticated;
 grant execute on function public.match_institutions(text[], uuid) to service_role;
 grant execute on function public.confirm_institution_alias(text, uuid) to service_role;
+
+-- v4 (performance): store the normalised name so it isn't recomputed per search,
+-- and index it. The widget also sends names in batches of 40 (8-second statement limit).
+-- match_institutions was re-created to read s.name_norm and to add a `%` (similarity >= 0.3)
+-- candidate lookup in place of the unindexed reverse word-similarity scan; see the live definition.
+alter table public.institutions add column if not exists name_norm text generated always as (public.inst_norm(name)) stored;
+create index if not exists institutions_name_norm_gist on public.institutions using gist (name_norm extensions.gist_trgm_ops);
+drop index if exists public.institutions_name_norm_trgm;

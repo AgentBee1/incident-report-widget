@@ -5,7 +5,8 @@
 drop function if exists public.confirm_institution_alias(text, uuid);
 drop function if exists public.match_institutions(text[], uuid);
 drop table if exists public.institution_aliases;
-drop index if exists public.institutions_name_norm_trgm;
+drop index if exists public.institutions_name_norm_gist;
+alter table public.institutions drop column if exists name_norm;
 drop function if exists public.inst_is_pathway(text);
 drop function if exists public.inst_norm(text);
 -- Extensions left installed (harmless); to remove:
