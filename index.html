@@ -144,7 +144,7 @@
     .dup-badge { font-size: 10px; font-weight: 600; background: #fef3c7; color: #92400e; border-radius: 4px; padding: 1px 5px; margin-left: 5px; }
     .match-summary { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12px; color: #374151; }
     .match-summary button { background: none; border: none; color: #2563eb; cursor: pointer; font-size: 12px; font-family: inherit; padding: 0; }
-    .review-panel { margin-top: 14px; border: 1px solid #fde68a; border-radius: 10px; background: #fffbeb; overflow: hidden; }
+    .review-panel { margin-top: 14px; border: 1px solid #fde68a; border-radius: 10px; background: #fffbeb; }
     .review-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font-size: 12px; font-weight: 600; color: #92400e; border-bottom: 1px solid #fde68a; }
     .review-head button { background: #fff; border: 1px solid #fcd34d; border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 500; color: #92400e; cursor: pointer; font-family: inherit; }
     .review-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.4fr) auto; gap: 10px; align-items: center; padding: 9px 14px; border-bottom: 1px solid #fef3c7; background: #fff; font-size: 12px; }
@@ -171,6 +171,33 @@
     .review-panel.group-none .review-head { color: #4b5563; border-bottom-color: #e5e7eb; }
     .review-panel.group-likely { border-color: #bbf7d0; background: #f0fdf4; }
     .review-panel.group-likely .review-head { color: #166534; border-bottom-color: #bbf7d0; }
+    .review-row { grid-template-columns: minmax(0,0.8fr) minmax(0,1.6fr) auto; }
+    .pick-wrap { position: relative; flex: 1; min-width: 0; }
+    .pick-btn { width: 100%; display: flex; align-items: center; gap: 6px; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; font-size: 12px; font-family: inherit; cursor: pointer; text-align: left; color: #1a1d23; }
+    .pick-btn:hover:not(:disabled) { border-color: #93c5fd; }
+    .pick-btn:disabled { cursor: default; background: #f9fafb; }
+    .pick-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+    .pick-score { font-size: 11px; color: #6b7280; flex-shrink: 0; }
+    .pick-caret { color: #9ca3af; font-size: 10px; flex-shrink: 0; }
+    .pick-meta { font-size: 11px; color: #6b7280; margin-top: 3px; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 0; line-height: 1.5; }
+    .m-sep { margin: 0 5px; color: #d1d5db; }
+    .m-tag { font-size: 10px; font-weight: 600; border-radius: 4px; padding: 0 5px; }
+    .m-tag.auth { background: #dcfce7; color: #166534; }
+    .m-tag.client { background: #dbeafe; color: #1e40af; }
+    .m-tag.st { background: #f3f4f6; color: #374151; }
+    .m-tag.path { background: #ede9fe; color: #5b21b6; }
+    .m-tag.new { background: #e0f2fe; color: #075985; }
+    .m-dom { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: #374151; }
+    .m-warn { color: #b45309; }
+    .pick-pop { position: absolute; top: calc(100% + 4px); left: 0; right: 0; min-width: 420px; background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; box-shadow: 0 10px 30px rgba(0,0,0,0.12); z-index: 300; overflow: hidden; }
+    .pick-list, .pick-results { max-height: 320px; overflow-y: auto; }
+    .pick-opt { padding: 8px 12px; border-bottom: 1px solid #f3f4f6; cursor: pointer; }
+    .pick-opt:hover { background: #f8fafc; }
+    .pick-opt.on { background: #eff6ff; }
+    .pick-opt-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; font-weight: 500; color: #1a1d23; }
+    .pick-search { padding: 8px 10px; border-top: 1px solid #e5e7eb; background: #f9fafb; }
+    .pick-search input { width: 100%; padding: 7px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 12px; font-family: inherit; }
+    .pick-empty { padding: 10px 12px; font-size: 12px; color: #9ca3af; }
     .unknown-panel { margin-top: 10px; font-size: 12px; color: #6b7280; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .unknown-panel button { background: #fff; border: 1px solid #d1d5db; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; font-family: inherit; color: #374151; }
 
@@ -2123,8 +2150,9 @@ async function analyseInstitutions() {
     for (let i = 0; i < names.length; i += BATCH) batches.push(names.slice(i, i + BATCH));
     const res = (await Promise.all(batches.map(b => sbRpc('match_institutions', { p_names: b, p_agent_id: selectedAgent.id })))).flat();
     const rows = res.map(r => {
-      const options = r.institution_id ? [{ id: r.institution_id, name: r.institution_name, score: Number(r.score) }] : [];
-      (r.alternatives || []).forEach(a => { if (!options.some(o => o.id === a.id)) options.push({ id: a.id, name: a.name, score: Number(a.score) }); });
+      const options = (r.candidates || []).map(c => ({ ...c, score: Number(c.score) }));
+      if (r.institution_id && !options.some(o => o.id === r.institution_id))
+        options.unshift({ id: r.institution_id, name: r.institution_name, score: Number(r.score) });
       const group = (r.confidence === 'alias' || r.confidence === 'exact') ? 'matched'
         : r.confidence === 'likely' ? 'likely' : r.confidence === 'ambiguous' ? 'check' : 'none';
       return { input: r.input, group, confidence: r.confidence, options, selected: r.institution_id || null,
@@ -2179,7 +2207,7 @@ async function createRow(row) {
     if (!res.ok || !data || !data[0]) throw new Error((data && data.message) || `HTTP ${res.status}`);
     const inst = data[0];
     _instDetails[inst.id] = inst;
-    row.options.unshift({ id: inst.id, name: inst.name, score: 1 });
+    row.options.unshift({ id: inst.id, name: inst.name, score: 1, agents: 0, incidents: 0, created: true });
     row.selected = inst.id; row.original = inst.id; row.state = 'linked'; row.created = true;
   } catch (e) {
     setStatus('instStatus', 'error', `Could not create "${row.input}": ${e.message || e}`);
@@ -2935,6 +2963,68 @@ function initAccredDropdown() {
 }
 
 // ── Institution tag rendering ────────────────────────────────────
+// Candidate details shown in the picker and under each row.
+function metaHtml(o) {
+  const bits = [];
+  if (o.created) return '<span class="m-tag new">New record</span>';
+  if (o.authorised) bits.push('<span class="m-tag auth">Authorised for this agent</span>');
+  if (o.is_client) bits.push('<span class="m-tag client">Client</span>');
+  else if (o.status) bits.push(`<span class="m-tag st">${escHtml(o.status)}</span>`);
+  if (o.pathway) bits.push('<span class="m-tag path">Pathway</span>');
+  if (o.country) bits.push(escHtml(o.country));
+  if (o.domain) bits.push(`<span class="m-dom">${escHtml(o.domain)}</span>`);
+  if (o.agents != null) bits.push(`${o.agents} agent${o.agents === 1 ? '' : 's'} · ${o.incidents} incident${o.incidents === 1 ? '' : 's'}`);
+  if (o.has_email === false) bits.push('<span class="m-warn">no email</span>');
+  return bits.join('<span class="m-sep">·</span>') || '<span class="m-warn">no details</span>';
+}
+
+let _openPicker = null;
+function closePicker() { if (_openPicker) { _openPicker.remove(); _openPicker = null; } }
+document.addEventListener('click', e => { if (_openPicker && !e.target.closest('.pick-pop')) closePicker(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closePicker(); });
+
+function openPicker(btn, row) {
+  closePicker();
+  const pop = document.createElement('div');
+  pop.className = 'pick-pop';
+  const list = opts => opts.map((o, k) => `
+    <div class="pick-opt${o.id === row.selected ? ' on' : ''}" data-k="${k}">
+      <div class="pick-opt-top"><span>${escHtml(o.name)}</span>${o.score != null ? `<span class="pick-score">${Math.round(o.score * 100)}%</span>` : ''}</div>
+      <div class="pick-meta">${metaHtml(o)}</div>
+    </div>`).join('');
+  pop.innerHTML = `<div class="pick-list">${list(row.options)}</div>
+    <div class="pick-search"><input type="text" placeholder="Search for a different institution…" /></div>
+    <div class="pick-results"></div>`;
+  btn.closest('.pick-wrap').appendChild(pop);
+  _openPicker = pop;
+  pop.addEventListener('click', e => e.stopPropagation());
+  pop.querySelectorAll('.pick-list .pick-opt').forEach(el => el.addEventListener('click', () => {
+    const o = row.options[parseInt(el.dataset.k)]; closePicker(); changeRow(row, o.id);
+  }));
+  const input = pop.querySelector('input'), results = pop.querySelector('.pick-results');
+  let t = null;
+  input.addEventListener('input', () => {
+    clearTimeout(t);
+    const q = input.value.trim();
+    if (q.length < 2) { results.innerHTML = ''; return; }
+    t = setTimeout(async () => {
+      const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?name=ilike.*${encodeURIComponent(q)}*&select=id,name,country,status,is_client,contact_email,salutation&order=name&limit=12`);
+      const data = res.ok ? await res.json() : [];
+      const opts = (data || []).map(d => ({ id: d.id, name: d.name, country: d.country, status: d.status, is_client: d.is_client,
+        has_email: !!d.contact_email, domain: (d.contact_email || '').match(/@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?.[1] || null,
+        authorised: _authorisedIds.has(d.id), _d: d }));
+      results.innerHTML = opts.length ? list(opts) : '<div class="pick-empty">No matches</div>';
+      results.querySelectorAll('.pick-opt').forEach(el => el.addEventListener('click', () => {
+        const o = opts[parseInt(el.dataset.k)];
+        _instDetails[o.id] = o._d; delete o._d; o.score = null;
+        if (!row.options.some(x => x.id === o.id)) row.options.push(o);
+        closePicker(); changeRow(row, o.id);
+      }));
+    }, 250);
+  });
+  setTimeout(() => input.focus(), 0);
+}
+
 function renderInstTags() {
   const R = analysisResults;
   R.rows = R.rows || [];
@@ -2956,17 +3046,22 @@ function renderInstTags() {
     const auth = r.selected && _authorisedIds.has(r.selected);
     const dot = removed ? 'grey' : linked ? (auth ? 'green' : 'red') : 'amber';
     const dup = r.duplicates && r.selected === r.original ? `<span class="dup-badge" title="${r.duplicates + 1} records share this name — worth merging">${r.duplicates + 1} records</span>` : '';
-    const opts = r.options.map(o => `<option value="${o.id}"${o.id === r.selected ? ' selected' : ''}>${escHtml(o.name)}${r.group === 'matched' && o.id === r.original ? '' : ` (${Math.round(o.score * 100)}%)`}</option>`).join('');
+    const cur = r.options.find(o => o.id === r.selected);
     const select = r.options.length
-      ? `<select data-row-select="${i}"${removed ? ' disabled' : ''}>${r.selected ? '' : '<option value="" selected>— choose —</option>'}${opts}</select>`
-      : `<span style="color:#9ca3af;">No candidates</span>`;
+      ? `<button type="button" class="pick-btn" data-row-pick="${i}"${removed ? ' disabled' : ''}>
+           <span class="pick-name">${cur ? escHtml(cur.name) : '— choose —'}</span>
+           ${cur && cur.score != null && !(r.group === 'matched' && cur.id === r.original) ? `<span class="pick-score">${Math.round(cur.score * 100)}%</span>` : ''}
+           <span class="pick-caret">▾</span>
+         </button>
+         ${cur ? `<div class="pick-meta">${metaHtml(cur)}</div>` : ''}`
+      : `<button type="button" class="pick-btn" data-row-pick="${i}"${removed ? ' disabled' : ''}><span class="pick-name" style="color:#9ca3af;">No candidates — search…</span><span class="pick-caret">▾</span></button>`;
     let actions = '';
     if (removed) actions = `<button data-row-undo="${i}" title="Put back">↺</button>`;
     else if (linked) actions = `<span class="linked-tag ${auth ? 'auth' : 'risk'}">${auth ? 'Authorised' : 'Risk Radar'}</span><button class="no" data-row-remove="${i}" title="Leave out">✕</button>`;
     else actions = `${r.selected ? `<button class="ok" data-row-accept="${i}" title="Link this institution">✓</button>` : ''}${r.group === 'none' && !r.selected ? `<button data-row-create="${i}" title="Create a new institution with this name">＋ Create</button>` : ''}<button class="no" data-row-remove="${i}" title="Leave out">✕</button>`;
     return `<div class="review-row ${r.state}${r.group === 'matched' ? ' compact' : ''}">
       <div class="review-pasted" title="${escHtml(r.input)}"><span class="dot ${dot}" style="display:inline-block;margin-right:6px;"></span>${escHtml(r.input)}</div>
-      <div class="review-choice">${select}${dup}</div>
+      <div class="review-choice"><div class="pick-wrap">${select}</div>${dup}</div>
       <div class="review-actions">${actions}</div>
     </div>`;
   };
@@ -2987,7 +3082,7 @@ function renderInstTags() {
   }).join('');
 
   const rowAt = el => R.rows[parseInt(el.getAttribute(Object.keys(el.dataset).map(k => 'data-' + k.replace(/[A-Z]/g, m => '-' + m.toLowerCase()))[0]))];
-  rv.querySelectorAll('[data-row-select]').forEach(el => el.addEventListener('change', () => { if (el.value) changeRow(rowAt(el), el.value); }));
+  rv.querySelectorAll('[data-row-pick]').forEach(el => el.addEventListener('click', e => { e.stopPropagation(); openPicker(el, rowAt(el)); }));
   rv.querySelectorAll('[data-row-accept]').forEach(el => el.addEventListener('click', () => { el.disabled = true; acceptRow(rowAt(el)); }));
   rv.querySelectorAll('[data-row-remove]').forEach(el => el.addEventListener('click', () => { rowAt(el).state = 'removed'; refreshInst(); }));
   rv.querySelectorAll('[data-row-undo]').forEach(el => el.addEventListener('click', () => { const r = rowAt(el); r.state = r.group === 'matched' ? 'linked' : 'pending'; refreshInst(); }));
@@ -3076,7 +3171,8 @@ function initInstManualAdd() {
     _instDetails[inst.id] = inst;
     if (selectedAgent && !_agentFamilyIds.length) { try { await loadAgentContext(); } catch (e) {} }
     analysisResults.rows = analysisResults.rows || [];
-    analysisResults.rows.push({ input: inst.name, group: 'matched', confidence: 'manual', options: [{ id: inst.id, name: inst.name, score: 1 }],
+    analysisResults.rows.push({ input: inst.name, group: 'matched', confidence: 'manual',
+      options: [{ id: inst.id, name: inst.name, score: null, status: inst.status, is_client: inst.is_client, has_email: !!inst.contact_email, authorised: _authorisedIds.has(inst.id) }],
       selected: inst.id, original: inst.id, state: 'linked', duplicates: 0 });
     document.getElementById('instResults').style.display = 'block';
     syncLinked();

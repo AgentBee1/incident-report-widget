@@ -156,3 +156,8 @@ grant execute on function public.confirm_institution_alias(text, uuid) to servic
 alter table public.institutions add column if not exists name_norm text generated always as (public.inst_norm(name)) stored;
 create index if not exists institutions_name_norm_gist on public.institutions using gist (name_norm extensions.gist_trgm_ops);
 drop index if exists public.institutions_name_norm_trgm;
+
+-- v5 (candidate details): match_institutions now also returns `candidates` (top 5 per name) with
+-- country, status, is_client, has_email, domain (website, else contact-email domain), pathway flag,
+-- linked agent and incident counts, and whether the agent is authorised there. Ties are broken by
+-- usage (agents + incidents). Live definition: select pg_get_functiondef('public.match_institutions(text[],uuid)'::regprocedure);
