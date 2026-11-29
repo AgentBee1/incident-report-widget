@@ -140,6 +140,26 @@
     .dot.green { background: #22c55e; }
     .dot.red { background: #ef4444; }
     .dot.grey { background: #9ca3af; }
+    .dot.amber { background: #f59e0b; }
+    .dup-badge { font-size: 10px; font-weight: 600; background: #fef3c7; color: #92400e; border-radius: 4px; padding: 1px 5px; margin-left: 5px; }
+    .match-summary { display: flex; align-items: center; gap: 10px; margin-top: 12px; font-size: 12px; color: #374151; }
+    .match-summary button { background: none; border: none; color: #2563eb; cursor: pointer; font-size: 12px; font-family: inherit; padding: 0; }
+    .review-panel { margin-top: 14px; border: 1px solid #fde68a; border-radius: 10px; background: #fffbeb; overflow: hidden; }
+    .review-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font-size: 12px; font-weight: 600; color: #92400e; border-bottom: 1px solid #fde68a; }
+    .review-head button { background: #fff; border: 1px solid #fcd34d; border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 500; color: #92400e; cursor: pointer; font-family: inherit; }
+    .review-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.4fr) auto; gap: 10px; align-items: center; padding: 9px 14px; border-bottom: 1px solid #fef3c7; background: #fff; font-size: 12px; }
+    .review-row:last-child { border-bottom: none; }
+    .review-pasted { color: #6b7280; overflow: hidden; text-overflow: ellipsis; }
+    .review-pasted .conf { display: inline-block; font-size: 10px; font-weight: 600; border-radius: 4px; padding: 1px 5px; margin-right: 6px; }
+    .conf.likely { background: #dcfce7; color: #166534; }
+    .conf.ambiguous { background: #fef3c7; color: #92400e; }
+    .review-row select { width: 100%; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 12px; font-family: inherit; background: #fff; }
+    .review-actions { display: flex; gap: 4px; }
+    .review-actions button { border: 1px solid #e5e7eb; background: #fff; border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer; font-family: inherit; }
+    .review-actions .ok { border-color: #bbf7d0; color: #15803d; }
+    .review-actions .no { color: #9ca3af; }
+    .unknown-panel { margin-top: 10px; font-size: 12px; color: #6b7280; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .unknown-panel button { background: #fff; border: 1px solid #d1d5db; border-radius: 6px; padding: 3px 9px; font-size: 11px; cursor: pointer; font-family: inherit; color: #374151; }
 
     .legend {
       display: flex; gap: 16px; flex-wrap: wrap; font-size: 11px; color: #6b7280;
@@ -931,10 +951,14 @@ async function submitAuth() {
       <span id="analyseBtnIcon">⚡</span> Analyse authorisation status
     </button>
     <div id="instResults" style="display:none;">
+      <div class="match-summary" id="instMatchSummary"></div>
       <div class="inst-tags" id="instTags"></div>
+      <div id="instReview"></div>
+      <div id="instUnknownActions"></div>
       <div class="legend">
         <div class="legend-item"><span class="dot green"></span> Authorised — Your Agents widget</div>
         <div class="legend-item"><span class="dot red"></span> Not authorised — Risk Radar widget</div>
+        <div class="legend-item"><span class="dot amber"></span> Needs your decision</div>
         <div class="legend-item"><span class="dot grey"></span> Institution not found</div>
       </div>
       <div style="margin-top:14px;position:relative;">
@@ -1045,7 +1069,7 @@ function currentIssuer() {
   if (_issuerMode === 'aggregator') return _issuingAgent ? { kind: 'aggregator', id: _issuingAgent.id, name: _issuingAgent.agency_name } : null;
   return _issuingInstitution ? { kind: 'institution', id: _issuingInstitution.id, name: _issuingInstitution.name } : null;
 }
-let analysisResults = { authorised: [], risk: [], unknown: [] };
+let analysisResults = { authorised: [], risk: [], unknown: [], review: [] };
 let submittedIncidentId = null;
 let searchTimeout = null;
 
@@ -2006,40 +2030,163 @@ function applyAwardNotifyLabels() {
 }
 
 // ── Analyse institutions ─────────────────────────────────────────
+// One server-side call (match_institutions) scores every pasted name: alias / exact go straight
+// in; likely / ambiguous wait in the review panel; none goes to "not found". Accepted review picks
+// are saved as aliases so the same text matches exactly next time.
+const NON_CLIENT_STATUSES = ['Cold', 'Warm', 'Former Client', 'Trial Over', 'Unsubscribed', null];
+let _showMatchedTags = false;
+
+function escHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+async function sbRpc(fn, body) {
+  const res = await sbFetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((data && (data.message || data.error)) || `${fn} failed (${res.status})`);
+  return data;
+}
+
+async function fetchInstitutionsById(ids) {
+  if (!ids.length) return {};
+  const out = {};
+  for (let i = 0; i < ids.length; i += 80) {
+    const chunk = ids.slice(i, i + 80);
+    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?id=in.(${chunk.join(',')})&select=id,name,contact_email,salutation,status,is_client`);
+    if (!res.ok) throw new Error(`Could not load institution details (${res.status})`);
+    (await res.json()).forEach(r => { out[r.id] = r; });
+  }
+  return out;
+}
+
+function agentFamilyIds() {
+  return _agentFamilyIds || [];
+}
+let _agentFamilyIds = null;
+
+async function loadAgentFamily() {
+  const canonicalId = selectedAgent.canonical_agent_id || selectedAgent.id;
+  const ids = new Set([selectedAgent.id, canonicalId]);
+  const res = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?canonical_agent_id=eq.${canonicalId}&select=id`);
+  if (!res.ok) throw new Error(`Could not load agent family (${res.status})`);
+  (await res.json() || []).forEach(a => ids.add(a.id));
+  _agentFamilyIds = [...ids];
+  return _agentFamilyIds;
+}
+
+async function isAuthorisedFor(institutionId) {
+  const fam = agentFamilyIds();
+  if (!fam.length) return false;
+  const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institution_agent_links?agent_id=in.(${fam.join(',')})&institution_id=eq.${institutionId}&link_type=eq.authorised&select=agent_id&limit=1`);
+  if (!res.ok) throw new Error(`Authorisation check failed (${res.status})`);
+  const d = await res.json();
+  return !!(d && d.length);
+}
+
+function makeEntry(pasted, inst, extra = {}) {
+  return { name: pasted, institutionId: inst.id, institutionName: inst.name, contact_email: inst.contact_email,
+    salutation: inst.salutation, status: inst.status, is_client: inst.is_client,
+    isNonClient: !inst.is_client || NON_CLIENT_STATUSES.includes(inst.status), ...extra };
+}
+
+function alreadyLinked(id) { return [...analysisResults.authorised, ...analysisResults.risk].some(i => i.institutionId === id); }
+
 async function analyseInstitutions() {
   if (!selectedAgent) { setStatus('instStatus', 'error', 'Please select an agent first.'); return; }
   const raw = document.getElementById('institutionsList').value.trim();
   if (!raw) { setStatus('instStatus', 'error', 'Please enter at least one institution name.'); return; }
-  const names = raw.split('\n').map(s => s.trim()).filter(Boolean);
+  const names = [...new Set(raw.split('\n').map(s => s.trim()).filter(Boolean))];
   const btn = document.getElementById('analyseBtn');
   btn.disabled = true; document.getElementById('analyseBtnIcon').textContent = '…';
-  setStatus('instStatus', 'info', `Analysing ${names.length} institution(s)…`);
-  analysisResults = { authorised: [], risk: [], unknown: [] };
-  const NON_CLIENT_STATUSES = ['Cold', 'Warm', 'Former Client', 'Trial Over', 'Unsubscribed', null];
-  const canonicalId = selectedAgent.canonical_agent_id || selectedAgent.id;
-  const agentIdChain = new Set([selectedAgent.id, canonicalId]);
-  const familyRes = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?canonical_agent_id=eq.${canonicalId}&select=id`);
-  (await familyRes.json() || []).forEach(a => agentIdChain.add(a.id));
-  const familyIdList = [...agentIdChain].join(',');
-  for (const name of names) {
-    const instRes = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?name=ilike.*${encodeURIComponent(name)}*&select=id,name,contact_email,salutation,status,is_client&limit=1`);
-    const instData = await instRes.json();
-    if (!instData || !instData.length) { analysisResults.unknown.push({ name }); continue; }
-    const inst = instData[0];
-    const isNonClient = !inst.is_client || NON_CLIENT_STATUSES.includes(inst.status);
-    const linkRes = await sbFetch(`${SUPABASE_URL}/rest/v1/institution_agent_links?agent_id=in.(${familyIdList})&institution_id=eq.${inst.id}&link_type=eq.authorised&select=agent_id&limit=1`);
-    const linkData = await linkRes.json();
-    const entry = { name, institutionId: inst.id, institutionName: inst.name, contact_email: inst.contact_email, salutation: inst.salutation, status: inst.status, is_client: inst.is_client, isNonClient };
-    if (linkData && linkData.length) analysisResults.authorised.push(entry);
-    else analysisResults.risk.push(entry);
+  setStatus('instStatus', 'info', `Matching ${names.length} institution(s)…`);
+  try {
+    await loadAgentFamily();
+    const rows = await sbRpc('match_institutions', { p_names: names, p_agent_id: selectedAgent.id });
+    const details = await fetchInstitutionsById([...new Set(rows.filter(r => r.institution_id).map(r => r.institution_id))]);
+    const results = { authorised: [], risk: [], unknown: [], review: [] };
+    const seen = new Set();
+    for (const r of rows) {
+      if (r.confidence === 'none' || !r.institution_id) { results.unknown.push({ name: r.input }); continue; }
+      if (r.confidence === 'alias' || r.confidence === 'exact') {
+        if (seen.has(r.institution_id)) continue;
+        seen.add(r.institution_id);
+        const inst = details[r.institution_id] || { id: r.institution_id, name: r.institution_name };
+        const entry = makeEntry(r.input, inst, { duplicates: r.duplicate_records || 0 });
+        (r.is_authorised ? results.authorised : results.risk).push(entry);
+      } else {
+        const options = [{ id: r.institution_id, name: r.institution_name, score: Number(r.score) },
+          ...(r.alternatives || []).map(a => ({ id: a.id, name: a.name, score: Number(a.score) }))];
+        results.review.push({ input: r.input, confidence: r.confidence, options, selected: r.institution_id, duplicates: r.duplicate_records || 0 });
+      }
+    }
+    analysisResults = results;
+    _showMatchedTags = false;
+    renderInstTags();
+    document.getElementById('instResults').style.display = 'block';
+    renderMissingPanel();
+    const _mc = [...results.authorised, ...results.risk].filter(i => !i.contact_email || !i.salutation || !i.status).length;
+    setStatus('instStatus', 'success', `Done — ${results.authorised.length} authorised · ${results.risk.length} risk radar · ${results.review.length} to review · ${results.unknown.length} not found.${_mc ? ' · ⚠️ ' + _mc + ' missing contact data.' : ''}`);
+  } catch (e) {
+    setStatus('instStatus', 'error', `Matching failed: ${e.message || e}. Nothing was changed — try again.`);
+  } finally {
+    btn.disabled = false; document.getElementById('analyseBtnIcon').textContent = '⚡';
+    updatePreview();
   }
-  renderInstTags();
-  document.getElementById('instResults').style.display = 'block';
-  renderMissingPanel();
-  const _mc = [...analysisResults.authorised, ...analysisResults.risk].filter(i => !i.contact_email || !i.salutation || !i.status).length;
-  setStatus('instStatus', 'success', `Done — ${analysisResults.authorised.length} authorised · ${analysisResults.risk.length} risk radar · ${analysisResults.unknown.length} not found.${_mc ? ' · ⚠️ ' + _mc + ' missing contact data.' : ''}`);
-  btn.disabled = false; document.getElementById('analyseBtnIcon').textContent = '⚡';
-  updatePreview();
+}
+
+async function acceptReview(idx) {
+  const item = analysisResults.review[idx];
+  if (!item) return;
+  const id = item.selected;
+  try {
+    if (!alreadyLinked(id)) {
+      const inst = (await fetchInstitutionsById([id]))[id];
+      if (!inst) throw new Error('Institution not found');
+      const entry = makeEntry(item.input, inst);
+      ((await isAuthorisedFor(id)) ? analysisResults.authorised : analysisResults.risk).push(entry);
+    }
+    await sbRpc('confirm_institution_alias', { p_raw: item.input, p_institution_id: id });
+    analysisResults.review.splice(idx, 1);
+  } catch (e) {
+    setStatus('instStatus', 'error', `Could not accept "${item.input}": ${e.message || e}`);
+  }
+  renderInstTags(); renderMissingPanel(); updatePreview();
+}
+
+async function acceptAllLikely() {
+  const likely = analysisResults.review.filter(r => r.confidence === 'likely');
+  for (const r of likely) {
+    const idx = analysisResults.review.indexOf(r);
+    if (idx >= 0) await acceptReview(idx);
+  }
+}
+
+async function createUnknown(idx) {
+  const item = analysisResults.unknown[idx];
+  if (!item) return;
+  try {
+    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?select=id,name,contact_email,salutation,status,is_client`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Prefer: 'return=representation' },
+      body: JSON.stringify({ name: item.name }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data || !data[0]) throw new Error((data && data.message) || `HTTP ${res.status}`);
+    analysisResults.risk.push(makeEntry(item.name, data[0]));
+    analysisResults.unknown.splice(idx, 1);
+  } catch (e) {
+    setStatus('instStatus', 'error', `Could not create "${item.name}": ${e.message || e}`);
+  }
+  renderInstTags(); renderMissingPanel(); updatePreview();
+}
+
+async function createAllUnknown() {
+  if (!analysisResults.unknown.length) return;
+  if (!confirm(`Create ${analysisResults.unknown.length} new institution record(s)? Country and contact details can be filled in afterwards.`)) return;
+  while (analysisResults.unknown.length) {
+    const before = analysisResults.unknown.length;
+    await createUnknown(0);
+    if (analysisResults.unknown.length === before) break; // stop on error
+  }
 }
 
 function markFilled(el) { el.classList.toggle('filled', el.value.trim() !== ''); }
@@ -2605,7 +2752,7 @@ function _resetAwardFields() {
 }
 
 function resetFormSilent() {
-  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [] }; submittedIncidentId = null;
+  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [], review: [] }; submittedIncidentId = null;
   agentInput.value = ''; _canonicalAgent = null;
   const matchList = document.getElementById('agentMatchList'); if (matchList) matchList.style.display = 'none';
   document.getElementById('branchPanel').style.display = 'none';
@@ -2654,7 +2801,7 @@ function resetFormSilent() {
 
 function resetForm() {
   if (!confirm('Reset the form?')) return;
-  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [] }; submittedIncidentId = null;
+  selectedAgent = null; analysisResults = { authorised: [], risk: [], unknown: [], review: [] }; submittedIncidentId = null;
   agentInput.value = ''; _canonicalAgent = null;
   const matchList = document.getElementById('agentMatchList'); if (matchList) matchList.style.display = 'none';
   document.getElementById('branchPanel').style.display = 'none';
@@ -2784,18 +2931,66 @@ function initAccredDropdown() {
 
 // ── Institution tag rendering ────────────────────────────────────
 function renderInstTags() {
+  const R = analysisResults;
+  R.review = R.review || [];
+  const matched = R.authorised.length + R.risk.length;
+  const summary = document.getElementById('instMatchSummary');
+  const showTags = _showMatchedTags || matched <= 20 || !R.review.length;
+  summary.innerHTML = matched
+    ? `<span><span class="dot green" style="display:inline-block;"></span> ${R.authorised.length} authorised · <span class="dot red" style="display:inline-block;"></span> ${R.risk.length} risk radar</span>
+       ${matched > 20 && R.review.length ? `<button id="toggleMatchedBtn">${showTags ? 'Hide' : 'Show'} ${matched} matched</button>` : ''}`
+    : '';
+  const tb = document.getElementById('toggleMatchedBtn');
+  if (tb) tb.addEventListener('click', () => { _showMatchedTags = !showTags; renderInstTags(); });
+
+  const dup = i => i.duplicates ? `<span class="dup-badge" title="${i.duplicates + 1} records share this name — worth merging">${i.duplicates + 1} records</span>` : '';
+  const pasted = i => (i.name && i.name !== i.institutionName) ? ` title="Pasted: ${escHtml(i.name)}"` : '';
   const container = document.getElementById('instTags');
   container.innerHTML = [
-    ...analysisResults.authorised.map((i, idx) =>
-      `<span class="inst-tag auth" style="padding-right:6px;"><span class="dot green"></span>${i.institutionName}<button data-remove-auth="${idx}" title="Remove" style="background:none;border:none;color:#86efac;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`),
-    ...analysisResults.risk.map((i, idx) =>
-      `<span class="inst-tag risk" style="padding-right:6px;"><span class="dot red"></span>${i.institutionName}<button data-remove-risk="${idx}" title="Remove" style="background:none;border:none;color:#fca5a5;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`),
-    ...analysisResults.unknown.map((i, idx) =>
-      `<span class="inst-tag unknown" style="padding-right:6px;"><span class="dot grey"></span>${i.name}<button data-remove-unknown="${idx}" title="Remove" style="background:none;border:none;color:#d1d5db;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`),
+    ...(showTags ? R.authorised.map((i, idx) =>
+      `<span class="inst-tag auth"${pasted(i)} style="padding-right:6px;"><span class="dot green"></span>${escHtml(i.institutionName)}${dup(i)}<button data-remove-auth="${idx}" title="Remove" style="background:none;border:none;color:#86efac;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`) : []),
+    ...(showTags ? R.risk.map((i, idx) =>
+      `<span class="inst-tag risk"${pasted(i)} style="padding-right:6px;"><span class="dot red"></span>${escHtml(i.institutionName)}${dup(i)}<button data-remove-risk="${idx}" title="Remove" style="background:none;border:none;color:#fca5a5;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`) : []),
+    ...R.unknown.map((i, idx) =>
+      `<span class="inst-tag unknown" style="padding-right:6px;"><span class="dot grey"></span>${escHtml(i.name)}<button data-create-unknown="${idx}" title="Create this institution" style="background:none;border:none;color:#2563eb;cursor:pointer;font-size:11px;font-weight:600;padding:0 0 0 6px;font-family:inherit;">＋ Create</button><button data-remove-unknown="${idx}" title="Remove" style="background:none;border:none;color:#d1d5db;cursor:pointer;font-size:13px;line-height:1;padding:0 0 0 4px;display:inline-flex;align-items:center;">×</button></span>`),
   ].join('');
-  container.querySelectorAll('[data-remove-auth]').forEach(btn => btn.addEventListener('click', () => { analysisResults.authorised.splice(parseInt(btn.getAttribute('data-remove-auth')), 1); renderInstTags(); updatePreview(); }));
-  container.querySelectorAll('[data-remove-risk]').forEach(btn => btn.addEventListener('click', () => { analysisResults.risk.splice(parseInt(btn.getAttribute('data-remove-risk')), 1); renderInstTags(); updatePreview(); }));
-  container.querySelectorAll('[data-remove-unknown]').forEach(btn => btn.addEventListener('click', () => { analysisResults.unknown.splice(parseInt(btn.getAttribute('data-remove-unknown')), 1); renderInstTags(); updatePreview(); }));
+  container.querySelectorAll('[data-remove-auth]').forEach(btn => btn.addEventListener('click', () => { R.authorised.splice(parseInt(btn.getAttribute('data-remove-auth')), 1); renderInstTags(); renderMissingPanel(); updatePreview(); }));
+  container.querySelectorAll('[data-remove-risk]').forEach(btn => btn.addEventListener('click', () => { R.risk.splice(parseInt(btn.getAttribute('data-remove-risk')), 1); renderInstTags(); renderMissingPanel(); updatePreview(); }));
+  container.querySelectorAll('[data-remove-unknown]').forEach(btn => btn.addEventListener('click', () => { R.unknown.splice(parseInt(btn.getAttribute('data-remove-unknown')), 1); renderInstTags(); updatePreview(); }));
+  container.querySelectorAll('[data-create-unknown]').forEach(btn => btn.addEventListener('click', () => { btn.disabled = true; createUnknown(parseInt(btn.getAttribute('data-create-unknown'))); }));
+
+  const ua = document.getElementById('instUnknownActions');
+  ua.innerHTML = R.unknown.length > 1
+    ? `<div class="unknown-panel">${R.unknown.length} not found <button id="createAllUnknownBtn">＋ Create all ${R.unknown.length}</button></div>` : '';
+  const cab = document.getElementById('createAllUnknownBtn');
+  if (cab) cab.addEventListener('click', () => { cab.disabled = true; createAllUnknown(); });
+
+  const rv = document.getElementById('instReview');
+  if (!R.review.length) { rv.innerHTML = ''; return; }
+  const nLikely = R.review.filter(r => r.confidence === 'likely').length;
+  rv.innerHTML = `<div class="review-panel">
+    <div class="review-head"><span><span class="dot amber" style="display:inline-block;"></span> ${R.review.length} to review — not linked until you accept</span>
+      ${nLikely ? `<button id="acceptAllLikelyBtn">✓ Accept all ${nLikely} likely</button>` : ''}</div>
+    ${R.review.map((r, idx) => `
+      <div class="review-row">
+        <div class="review-pasted" title="${escHtml(r.input)}"><span class="conf ${r.confidence}">${r.confidence === 'likely' ? 'Likely' : 'Check'}</span>${escHtml(r.input)}</div>
+        <select data-review-select="${idx}">
+          ${r.options.map(o => `<option value="${o.id}"${o.id === r.selected ? ' selected' : ''}>${escHtml(o.name)} (${Math.round(o.score * 100)}%)</option>`).join('')}
+        </select>
+        <div class="review-actions">
+          <button class="ok" data-review-accept="${idx}" title="Accept and remember this match">✓</button>
+          <button class="no" data-review-skip="${idx}" title="Skip — none of these">✕</button>
+        </div>
+      </div>`).join('')}
+  </div>`;
+  rv.querySelectorAll('[data-review-select]').forEach(sel => sel.addEventListener('change', () => { R.review[parseInt(sel.getAttribute('data-review-select'))].selected = sel.value; }));
+  rv.querySelectorAll('[data-review-accept]').forEach(btn => btn.addEventListener('click', () => { btn.disabled = true; acceptReview(parseInt(btn.getAttribute('data-review-accept'))); }));
+  rv.querySelectorAll('[data-review-skip]').forEach(btn => btn.addEventListener('click', () => {
+    const i = parseInt(btn.getAttribute('data-review-skip'));
+    R.unknown.push({ name: R.review[i].input }); R.review.splice(i, 1); renderInstTags(); updatePreview();
+  }));
+  const aal = document.getElementById('acceptAllLikelyBtn');
+  if (aal) aal.addEventListener('click', () => { aal.disabled = true; acceptAllLikely(); });
 }
 
 // ── Missing data panel ───────────────────────────────────────────

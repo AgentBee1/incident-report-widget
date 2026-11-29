@@ -22,6 +22,8 @@ const WRITE_TABLES = new Set([
   'agents', 'incidents', 'incident_institution_links', 'incident_accreditation_links',
   'institution_agent_links', 'institutions',
 ]);
+// Database functions the pages may call (POST /rest/v1/rpc/<name>).
+const RPC_FUNCTIONS = new Set(['match_institutions', 'confirm_institution_alias']);
 const METHODS = new Set(['GET', 'POST', 'PATCH']);
 const PASS_HEADERS = ['prefer', 'range', 'range-unit', 'accept'];
 
@@ -39,10 +41,15 @@ export default async function handler(req, res) {
 
   const p = typeof req.query.p === 'string' ? req.query.p : '';
   const [table, query = ''] = p.split(/\?(.*)/s);
-  if (!/^[a-z_]+$/.test(table)) return fail(res, 400, 'Invalid table');
-
-  const allowed = method === 'GET' ? READ_TABLES : WRITE_TABLES;
-  if (!allowed.has(table)) return fail(res, 403, `${method} on ${table} is not allowed`);
+  const rpc = table.startsWith('rpc/') ? table.slice(4) : null;
+  if (rpc !== null) {
+    if (method !== 'POST') return fail(res, 405, 'RPC calls must be POST');
+    if (!RPC_FUNCTIONS.has(rpc)) return fail(res, 403, `rpc ${rpc} is not allowed`);
+  } else {
+    if (!/^[a-z_]+$/.test(table)) return fail(res, 400, 'Invalid table');
+    const allowed = method === 'GET' ? READ_TABLES : WRITE_TABLES;
+    if (!allowed.has(table)) return fail(res, 403, `${method} on ${table} is not allowed`);
+  }
 
   // An unfiltered PATCH would update every row; the pages always filter by id.
   if (method === 'PATCH' && !/(^|&)[a-z_]+=[a-z]+\./.test(query)) {
