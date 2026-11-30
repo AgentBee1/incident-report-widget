@@ -353,6 +353,9 @@
     }
     .btn-save-inst:hover:not(:disabled) { background: #dcfce7; }
     .btn-save-inst:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-save-inst.saving:disabled { opacity: 0.7; cursor: progress; }
+    .btn-save-inst.saved, .btn-save-inst.saved:disabled { opacity: 1; background: #16a34a; border-color: #16a34a; color: #fff; cursor: default; }
+    .btn-save-inst.failed { background: #fef2f2; border-color: #fecaca; color: #b91c1c; }
     .save-inst-status { font-size: 11px; margin-top: 6px; display: none; }
     .email-input-row { display: flex; gap: 6px; }
     .email-input-row input { flex: 1; min-width: 0; }
@@ -2224,6 +2227,26 @@ async function createAllUnknown() {
 
 function markFilled(el) { el.classList.toggle('filled', el.value.trim() !== ''); }
 
+// Any edit after a save turns the row's button back into "Save changes".
+function markRowUnsaved(institutionId) {
+  const btn = document.querySelector(`.btn-save-inst[data-institution-id="${institutionId}"]`);
+  if (!btn || btn.classList.contains('saving')) return;
+  btn.classList.remove('saved', 'failed'); btn.disabled = false; btn.textContent = 'Save changes';
+}
+function _rowIdFromField(el) {
+  const m = el && el.id && el.id.match(/^edit-(?:email|sal|status)-(.+)$/);
+  return m ? m[1] : null;
+}
+document.addEventListener('input', e => { const id = _rowIdFromField(e.target); if (id) markRowUnsaved(id); });
+document.addEventListener('change', e => { const id = _rowIdFromField(e.target); if (id) markRowUnsaved(id); });
+
+// When Find supplies an email for a row with no status, default the status to Cold.
+function defaultStatusCold(institutionId) {
+  const sel = document.getElementById('edit-status-' + institutionId);
+  if (sel && !sel.value) { sel.value = 'Cold'; markFilled(sel); }
+  markRowUnsaved(institutionId);
+}
+
 document.addEventListener('click', function(e) {
   const saveBtn = e.target.closest('[data-institution-id]');
   if (saveBtn) saveInstitutionData(saveBtn.getAttribute('data-institution-id'));
@@ -2276,6 +2299,7 @@ async function runFindEmail({ institutionId, name, inputEl, boxEl, btn }) {
         inputEl.value = r.email;
         inputEl.classList.remove('filled');
         inputEl.classList.add('suggested');
+        if (inputEl.id && inputEl.id.startsWith('edit-email-')) defaultStatusCold(institutionId);
       }
       const src = _safeUrl(r.source_url);
       boxEl.innerHTML = `<span class="conf ${r.confidence}">${_escH(r.confidence)}</span>Suggested: <b>${_escH(r.email)}</b>`
@@ -2288,6 +2312,7 @@ async function runFindEmail({ institutionId, name, inputEl, boxEl, btn }) {
     boxEl.querySelectorAll('[data-alt-email]').forEach(b => b.addEventListener('click', () => {
       inputEl.value = b.getAttribute('data-alt-email');
       inputEl.classList.remove('filled'); inputEl.classList.add('suggested');
+      if (inputEl.id && inputEl.id.startsWith('edit-email-')) defaultStatusCold(institutionId);
     }));
   } catch (e) {
     boxEl.innerHTML = `<span class="err">✗ Find email failed: ${_escH(e.message)}</span>`;
@@ -2356,6 +2381,8 @@ async function saveInstitutionData(institutionId) {
   if (salutation) payload.salutation = salutation;
   if (status) payload.status = status;
   if (!Object.keys(payload).length) { statusEl.className = 'save-inst-status err'; statusEl.textContent = 'Nothing to save.'; return; }
+  const btn = document.querySelector(`.btn-save-inst[data-institution-id="${institutionId}"]`);
+  if (btn) { btn.disabled = true; btn.classList.remove('saved', 'failed'); btn.classList.add('saving'); btn.textContent = 'Saving…'; }
   try {
     const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?id=eq.${institutionId}`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json', 'Prefer': 'return=minimal' },
@@ -2365,9 +2392,14 @@ async function saveInstitutionData(institutionId) {
     rememberInstitutionEdits(institutionId, payload);
     const _em = document.getElementById(`edit-email-${institutionId}`); if (_em && _em.classList.contains('suggested')) { _em.classList.remove('suggested'); markFilled(_em); }
     const _fs = document.getElementById(`find-status-${institutionId}`); if (_fs) _fs.innerHTML = '';
-    statusEl.className = 'save-inst-status ok'; statusEl.textContent = '✓ Saved — edit any field and save again to update.';
-    setTimeout(() => { statusEl.className = 'save-inst-status'; statusEl.textContent = ''; }, 3000);
-  } catch(e) { statusEl.className = 'save-inst-status err'; statusEl.textContent = '✗ ' + e.message; }
+    if (btn) { btn.classList.remove('saving'); btn.classList.add('saved'); btn.textContent = '✓ Saved'; btn.disabled = true; }
+    const tag = document.getElementById(`missing-tag-${institutionId}`);
+    if (tag && payload.status) { tag.textContent = payload.status; tag.classList.toggle('auth', payload.status === 'Client'); tag.classList.toggle('risk', payload.status !== 'Client'); }
+    statusEl.className = 'save-inst-status'; statusEl.textContent = '';
+  } catch(e) {
+    if (btn) { btn.classList.remove('saving'); btn.classList.add('failed'); btn.textContent = '✗ Not saved — retry'; btn.disabled = false; }
+    statusEl.className = 'save-inst-status err'; statusEl.textContent = '✗ ' + e.message;
+  }
 }
 
 async function submitIncident() {
@@ -3122,7 +3154,7 @@ function renderMissingPanel() {
       </div>
       ${missing.map(inst => `
         <div class="missing-inst-row" id="missing-row-${inst.institutionId}">
-          <div class="missing-inst-name">${inst.institutionName}<span class="inst-tag ${inst.isNonClient ? 'risk' : 'auth'}" style="font-size:10px;padding:2px 7px;">${inst.status || 'No status'}</span></div>
+          <div class="missing-inst-name">${inst.institutionName}<span id="missing-tag-${inst.institutionId}" class="inst-tag ${inst.isNonClient ? 'risk' : 'auth'}" style="font-size:10px;padding:2px 7px;">${inst.status || 'No status'}</span></div>
           <div class="missing-fields-grid">
             <div class="missing-field"><label>Contact email</label><div class="email-input-row"><input type="email" id="edit-email-${inst.institutionId}" value="${inst.contact_email || ''}" placeholder="email@institution.edu" class="${inst.contact_email ? 'filled' : ''}" data-markfilled="true" /><button type="button" class="btn-find-email" data-find-email="${inst.institutionId}" title="Search the institution's website for a contact email">🔍 Find</button></div></div>
             <div class="missing-field"><label>Salutation</label><input type="text" id="edit-sal-${inst.institutionId}" value="${inst.salutation || inst.institutionName + ' Team'}" placeholder="Dear Risk Team" class="filled" data-markfilled="true" /></div>
