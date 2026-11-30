@@ -2238,6 +2238,7 @@ document.addEventListener('click', function(e) {
       if (emailEl) inst.contact_email = emailEl.value.trim() || null;
       if (salEl) inst.salutation = salEl.value.trim() || null;
       if (statEl) inst.status = statEl.value || null;
+      rememberInstitutionEdits(inst.institutionId, { contact_email: inst.contact_email, salutation: inst.salutation, status: inst.status });
     });
     renderMissingPanel();
   }
@@ -2332,6 +2333,19 @@ document.getElementById('findInstEmailBtn').addEventListener('click', function()
   runFindEmail({ institutionId: inst.id, name: inst.name, inputEl: document.getElementById('instEmailInput'), boxEl: document.getElementById('instEmailSuggest'), btn: this });
 });
 
+// Keep saved contact edits when the Section 3 list is re-synced (syncLinked rebuilds the entries
+// from _instDetails), and update the "no email" detail shown in the picker.
+function rememberInstitutionEdits(id, fields) {
+  _instDetails[id] = { ...(_instDetails[id] || { id }), ...fields };
+  [...analysisResults.authorised, ...analysisResults.risk].filter(i => i.institutionId === id).forEach(i => Object.assign(i, fields));
+  (analysisResults.rows || []).forEach(r => r.options.forEach(o => { if (o.id === id && 'contact_email' in fields) {
+    o.has_email = !!fields.contact_email;
+    const d = (fields.contact_email || '').match(/@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/);
+    if (d && !o.domain) o.domain = d[1];
+  } }));
+  if (document.getElementById('instReview') && (analysisResults.rows || []).length) renderInstTags();
+}
+
 async function saveInstitutionData(institutionId) {
   const email = document.getElementById(`edit-email-${institutionId}`).value.trim();
   const salutation = document.getElementById(`edit-sal-${institutionId}`).value.trim();
@@ -2348,6 +2362,7 @@ async function saveInstitutionData(institutionId) {
       body: JSON.stringify(payload),
     });
     if (!res.ok) { const e = await res.json(); throw new Error(e.message || res.statusText); }
+    rememberInstitutionEdits(institutionId, payload);
     const _em = document.getElementById(`edit-email-${institutionId}`); if (_em && _em.classList.contains('suggested')) { _em.classList.remove('suggested'); markFilled(_em); }
     const _fs = document.getElementById(`find-status-${institutionId}`); if (_fs) _fs.innerHTML = '';
     statusEl.className = 'save-inst-status ok'; statusEl.textContent = '✓ Saved — edit any field and save again to update.';
