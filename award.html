@@ -141,6 +141,23 @@ document.getElementById('logout').onclick = (e) => { e.preventDefault(); session
 const $ = (id) => document.getElementById(id);
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const sbGet = (path) => fetch(`${SUPABASE_URL}/rest/v1/${path}`, { headers: { apikey: KEY, Authorization: `Bearer ${KEY}` } }).then(r => { if (!r.ok) throw new Error(`Lookup failed (${r.status})`); return r.json(); });
+
+// Name search ranked by closeness, not alphabetically (1 Dec 2026): exact match, then names
+// starting with the query, then a word starting with it, then anywhere. Pulls prefix matches
+// plus a wide "contains" set so the best match isn't cut off by an alphabetical limit.
+function rankByName(rows, col, q) {
+  const ql = q.trim().toLowerCase(), seen = new Set(), out = [];
+  for (const r of rows || []) if (r && !seen.has(r.id)) { seen.add(r.id); out.push(r); }
+  const word = new RegExp('(^|[^a-z0-9])' + ql.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const score = n => { n = String(n || '').toLowerCase(); return n === ql ? 0 : n.startsWith(ql) ? 1 : word.test(n) ? 2 : 3; };
+  return out.sort((a, b) => score(a[col]) - score(b[col]) || String(a[col] || '').localeCompare(String(b[col] || '')));
+}
+async function rankedSearch(table, col, q, select, limit) {
+  const e = encodeURIComponent(q.trim()), base = `${table}?select=${select}&order=${col}`;
+  const get = path => sbGet(path).catch(() => []);
+  const [pre, any] = await Promise.all([get(`${base}&${col}=ilike.${e}*&limit=${limit}`), get(`${base}&${col}=ilike.*${e}*&limit=300`)]);
+  return rankByName([...(Array.isArray(pre) ? pre : []), ...(Array.isArray(any) ? any : [])], col, q).slice(0, limit);
+}
 const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Australia/Sydney' });
 $('awardDate').max = today;
 
@@ -180,7 +197,7 @@ picker({
   input: $('agentSearch'), drop: $('agentDrop'), chosen: $('agentChosen'), chosenName: $('agentChosenName'), clear: $('agentClear'),
   // Branch / variant records are shown and saved as their main brand.
   search: async (q) => {
-    const rows = await sbGet(`agents?agency_name=ilike.*${encodeURIComponent(q)}*&select=id,agency_name,country,canonical_agent_id&limit=15&order=agency_name`);
+    const rows = await rankedSearch('agents', 'agency_name', q, 'id,agency_name,country,canonical_agent_id', 15);
     const canonIds = [...new Set(rows.map(r => r.canonical_agent_id).filter(Boolean))];
     const canon = canonIds.length ? await sbGet(`agents?id=in.(${canonIds.join(',')})&select=id,agency_name,country`) : [];
     const byId = Object.fromEntries(canon.map(c => [c.id, c]));
@@ -196,7 +213,7 @@ picker({
 
 picker({
   input: $('instSearch'), drop: $('instDrop'), chosen: $('instChosen'), chosenName: $('instChosenName'), clear: $('instClear'),
-  search: async (q) => (await sbGet(`institutions?name=ilike.*${encodeURIComponent(q)}*&select=id,name,country,contact_email,is_client,status&limit=12&order=name`))
+  search: async (q) => (await rankedSearch('institutions', 'name', q, 'id,name,country,contact_email,is_client,status', 12))
     .map(i => ({ id: i.id, name: i.name, sub: i.country || '', contact_email: i.contact_email, is_client: i.is_client, status: i.status })),
   onPick: (it) => { inst = it; checkDuplicates(); checkInstEmail(); },
 });

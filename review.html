@@ -66,6 +66,23 @@ if (sessionStorage.getItem('ab-admin-auth') !== 'true' || sessionStorage.getItem
   throw new Error('not admin');
 }
 const sb = (path) => fetch(`${SUPABASE_URL}/rest/v1/${path}`, { headers: { apikey: KEY, Authorization: `Bearer ${KEY}` } }).then(r => r.json());
+
+// Name search ranked by closeness, not alphabetically (1 Dec 2026): exact match, then names
+// starting with the query, then a word starting with it, then anywhere. Pulls prefix matches
+// plus a wide "contains" set so the best match isn't cut off by an alphabetical limit.
+function rankByName(rows, col, q) {
+  const ql = q.trim().toLowerCase(), seen = new Set(), out = [];
+  for (const r of rows || []) if (r && !seen.has(r.id)) { seen.add(r.id); out.push(r); }
+  const word = new RegExp('(^|[^a-z0-9])' + ql.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const score = n => { n = String(n || '').toLowerCase(); return n === ql ? 0 : n.startsWith(ql) ? 1 : word.test(n) ? 2 : 3; };
+  return out.sort((a, b) => score(a[col]) - score(b[col]) || String(a[col] || '').localeCompare(String(b[col] || '')));
+}
+async function rankedSearch(table, col, q, select, limit) {
+  const e = encodeURIComponent(q.trim()), base = `${table}?select=${select}&order=${col}`;
+  const get = path => sb(path).catch(() => []);
+  const [pre, any] = await Promise.all([get(`${base}&${col}=ilike.${e}*&limit=${limit}`), get(`${base}&${col}=ilike.*${e}*&limit=300`)]);
+  return rankByName([...(Array.isArray(pre) ? pre : []), ...(Array.isArray(any) ? any : [])], col, q).slice(0, limit);
+}
 const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 // Official embeds, same rules as the Kudos site.
@@ -209,7 +226,7 @@ function searchInsts(id, q) {
   const drop = document.getElementById(`instDrop-${id}`);
   if (q.trim().length < 2) { drop.style.display = 'none'; return; }
   instTimer = setTimeout(async () => {
-    const rows = await sb(`institutions?name=ilike.*${encodeURIComponent(q.trim())}*&select=id,name,country&limit=12&order=name`);
+    const rows = await rankedSearch('institutions', 'name', q, 'id,name,country', 12);
     drop.innerHTML = rows.length ? rows.map(r => `<div onclick="pickInst('${id}','${r.id}',this.dataset.n)" data-n="${esc(r.name)}">${esc(r.name)}${r.country ? ` · ${esc(r.country)}` : ''}</div>`).join('')
       : '<div class="none">No matches</div>';
     drop.style.display = 'block';
@@ -312,7 +329,7 @@ function searchAgents(id, q) {
   const drop = document.getElementById(`agentDrop-${id}`);
   if (q.trim().length < 2) { drop.style.display = 'none'; return; }
   agentTimer = setTimeout(async () => {
-    const rows = await sb(`agents?agency_name=ilike.*${encodeURIComponent(q.trim())}*&select=id,agency_name,country,canonical_agent_id&limit=12&order=agency_name`);
+    const rows = await rankedSearch('agents', 'agency_name', q, 'id,agency_name,country,canonical_agent_id', 12);
     drop.innerHTML = rows.length ? rows.map(r => `<div style="padding:7px 10px;cursor:pointer;" onclick="pickAgent('${id}','${r.id}',this.textContent)">${esc(r.agency_name)}${r.country ? ` · ${esc(r.country)}` : ''}${r.canonical_agent_id ? ' (branch)' : ''}</div>`).join('')
       : '<div style="padding:7px 10px;color:#6b7280;">No matches</div>';
     drop.style.display = 'block';

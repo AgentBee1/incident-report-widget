@@ -1309,19 +1309,8 @@ function initIssuingInstSearch() {
     const q = input.value.trim();
     if (q.length < 2) { drop.style.display = 'none'; return; }
     _issuingInstSearchTimeout = setTimeout(async () => {
-      const res = await sbFetch(
-        `${SUPABASE_URL}/rest/v1/institutions?name=ilike.*${encodeURIComponent(q)}*&select=id,name,status,is_client,contact_email&order=name&limit=50`
-      );
-      const data = await res.json();
+      const data = await rankedSearch('institutions', 'name', q, 'id,name,status,is_client,contact_email', 50);
       if (!data || !data.length) { drop.style.display = 'none'; return; }
-      const ql = q.toLowerCase();
-      data.sort((a, b) => {
-        const aStarts = a.name.toLowerCase().startsWith(ql);
-        const bStarts = b.name.toLowerCase().startsWith(ql);
-        if (aStarts && !bStarts) return -1;
-        if (!aStarts && bStarts) return 1;
-        return a.name.localeCompare(b.name);
-      });
       drop.innerHTML = data.map((inst, i) =>
         `<div class="suggestion-item" data-issuing-index="${i}" style="padding:10px 14px;cursor:pointer;border-bottom:1px solid #f3f4f6;font-size:13px;">
           <div style="font-weight:500;color:#1a1d23;">${inst.name}</div>
@@ -1508,10 +1497,7 @@ function initIssuingAggSearch() {
     if (q.length < 2) { drop.style.display = 'none'; return; }
     _issuingAggSearchTimeout = setTimeout(async () => {
       try {
-        const res = await sbFetch(
-          `${SUPABASE_URL}/rest/v1/agents?agency_name=ilike.*${encodeURIComponent(q)}*&select=id,agency_name,country,canonical_agent_id,is_aggregator&order=agency_name&limit=40`
-        );
-        const rows = await res.json();
+        const rows = await rankedSearch('agents', 'agency_name', q, 'id,agency_name,country,canonical_agent_id,is_aggregator', 40);
         if (!Array.isArray(rows) || !rows.length) { drop.style.display = 'none'; return; }
 
         // Collapse branches/duplicates onto their canonical record.
@@ -1675,8 +1661,7 @@ let _suggestionAgents = [];
 
 async function fetchSuggestions(q) {
   try {
-    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?agency_name=ilike.*${encodeURIComponent(q)}*&select=id,agency_name,jurisdiction,risk_tier,country,risk_score,canonical_agent_id,email&limit=8&order=agency_name`);
-    await renderSuggestions(await res.json());
+    await renderSuggestions(await rankedSearch('agents', 'agency_name', q, 'id,agency_name,jurisdiction,risk_tier,country,risk_score,canonical_agent_id,email', 8));
   } catch(e) {}
 }
 
@@ -1949,8 +1934,7 @@ async function lookupAgent() {
   document.getElementById('newAgentPanel').classList.remove('visible');
   closeSuggestions();
   try {
-    const res = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?agency_name=ilike.*${encodeURIComponent(q)}*&select=id,agency_name,jurisdiction,risk_tier,country,risk_score,canonical_agent_id,email&limit=8&order=agency_name`);
-    const data = await res.json();
+    const data = await rankedSearch('agents', 'agency_name', q, 'id,agency_name,jurisdiction,risk_tier,country,risk_score,canonical_agent_id,email', 8);
     if (!data.length) { setStatus('agentStatus', 'error', 'No agent found matching that name.'); document.getElementById('newAgentName').value = q; document.getElementById('newAgentPanel').classList.add('visible'); return; }
     if (data.length === 1) { selectAgent(data[0]); clearStatus('agentStatus'); return; }
     _suggestionAgents = data;
@@ -2605,8 +2589,7 @@ function initParentAgentSearch() {
     const q = input.value.trim();
     if (q.length < 2) { suggestions.style.display = 'none'; return; }
     _parentSearchTimeout = setTimeout(async () => {
-      const res = await sbFetch(`${SUPABASE_URL}/rest/v1/agents?agency_name=ilike.*${encodeURIComponent(q)}*&select=id,agency_name,country,jurisdiction&limit=6&order=agency_name`);
-      const data = await res.json();
+      const data = await rankedSearch('agents', 'agency_name', q, 'id,agency_name,country,jurisdiction', 6);
       if (!data.length) { suggestions.style.display = 'none'; return; }
       suggestions.innerHTML = data.map((a, i) =>
         `<div class="suggestion-item" data-parent-index="${i}" style="padding:10px 14px;cursor:pointer;border-bottom:1px solid #f3f4f6;font-size:13px;">
@@ -2938,6 +2921,27 @@ function sbFetch(url, opts = {}) {
   });
 }
 
+// Name search ranked by closeness, not alphabetically (1 Dec 2026): exact match, then names
+// starting with the query, then a word starting with it, then anywhere. Pulls prefix matches
+// plus a wide "contains" set so the best match isn't cut off by an alphabetical limit.
+function rankByName(rows, col, q) {
+  const ql = q.trim().toLowerCase(), seen = new Set(), out = [];
+  for (const r of rows || []) if (r && !seen.has(r.id)) { seen.add(r.id); out.push(r); }
+  const word = new RegExp('(^|[^a-z0-9])' + ql.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const score = n => { n = String(n || '').toLowerCase(); return n === ql ? 0 : n.startsWith(ql) ? 1 : word.test(n) ? 2 : 3; };
+  return out.sort((a, b) => score(a[col]) - score(b[col]) || String(a[col] || '').localeCompare(String(b[col] || '')));
+}
+async function rankedSearch(table, col, q, select, limit) {
+  const base = `${SUPABASE_URL}/rest/v1/${table}?select=${select}&order=${col}`;
+  const e = encodeURIComponent(q.trim());
+  const get = url => sbFetch(url).then(r => r.ok ? r.json() : []).catch(() => []);
+  const [pre, any] = await Promise.all([
+    get(`${base}&${col}=ilike.${e}*&limit=${limit}`),
+    get(`${base}&${col}=ilike.*${e}*&limit=300`),
+  ]);
+  return rankByName([...(Array.isArray(pre) ? pre : []), ...(Array.isArray(any) ? any : [])], col, q).slice(0, limit);
+}
+
 function setStatus(id, type, msg) { const el = document.getElementById(id); el.className = `status ${type}`; el.textContent = msg; }
 function clearStatus(id) { const el = document.getElementById(id); el.className = 'status'; el.textContent = ''; }
 
@@ -3055,8 +3059,7 @@ function openPicker(btn, row) {
     const q = input.value.trim();
     if (q.length < 2) { results.innerHTML = ''; return; }
     t = setTimeout(async () => {
-      const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?name=ilike.*${encodeURIComponent(q)}*&select=id,name,country,status,is_client,contact_email,salutation&order=name&limit=12`);
-      const data = res.ok ? await res.json() : [];
+      const data = await rankedSearch('institutions', 'name', q, 'id,name,country,status,is_client,contact_email,salutation', 12);
       const opts = (data || []).map(d => ({ id: d.id, name: d.name, country: d.country, status: d.status, is_client: d.is_client,
         has_email: !!d.contact_email, domain: (d.contact_email || '').match(/@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/)?.[1] || null,
         authorised: _authorisedIds.has(d.id), _d: d }));
@@ -3189,17 +3192,8 @@ function initInstManualAdd() {
     const q = input.value.trim();
     if (q.length < 2) { drop.style.display = 'none'; return; }
     _instAddTimeout = setTimeout(async () => {
-      const res = await sbFetch(`${SUPABASE_URL}/rest/v1/institutions?name=ilike.*${encodeURIComponent(q)}*&select=id,name,contact_email,salutation,status,is_client&order=name&limit=10`);
-      const data = await res.json();
+      const data = await rankedSearch('institutions', 'name', q, 'id,name,contact_email,salutation,status,is_client', 10);
       if (!data || !data.length) { drop.style.display = 'none'; return; }
-      const ql = q.toLowerCase();
-      data.sort((a, b) => {
-        const aStarts = a.name.toLowerCase().startsWith(ql);
-        const bStarts = b.name.toLowerCase().startsWith(ql);
-        if (aStarts && !bStarts) return -1;
-        if (!aStarts && bStarts) return 1;
-        return a.name.localeCompare(b.name);
-      });
       drop.innerHTML = data.map((inst, i) =>
         `<div class="suggestion-item" data-inst-add-index="${i}" style="padding:10px 14px;cursor:pointer;border-bottom:1px solid #f3f4f6;font-size:13px;">
           <div style="font-weight:500;color:#1a1d23;">${inst.name}</div>
