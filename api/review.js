@@ -1,4 +1,4 @@
-import { verifySession } from './auth.js';
+import { requestRole } from './_kudos-admin.js';
 import { sb, sbService, createCirclePost } from './_kudos.js';
 
 // Review queue actions (admin only).
@@ -17,7 +17,7 @@ const uuid = (v) => /^[0-9a-f-]{36}$/i.test(v || '');
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
 
-  const role = verifySession(req.headers['x-session'], process.env.ADMIN_PASSPHRASE);
+  const role = await requestRole(req);
   if (!role) return res.status(401).json({ error: 'Your session has expired. Please reload and log in again.' });
   if (role !== 'admin') return res.status(403).json({ error: 'Only the admin can review awards.' });
 
