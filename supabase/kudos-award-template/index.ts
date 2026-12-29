@@ -1,7 +1,7 @@
 // kudos-award-template: reads, updates or tests one Postmark template, 46464153 "Kudos Email - Agents".
 //   {}                                      -> returns the template as it is now
 //   { "html": "...", "text": "..." }        -> replaces the HTML and text bodies (subject, name and layout are kept)
-//   { "test_to": "you@agentbee.net" }       -> sends the live template there with made-up details
+//   { "test_to": "you@agentbee.net" }       -> sends the live template there, filled in with the newest award on Kudos
 // Callers need the x-cron-secret header, like the other Kudos functions.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -31,20 +31,24 @@ Deno.serve(async (req) => {
   if (body?.test_to) {
     const to = String(body.test_to).trim();
     if (!/^[^@\s,;]+@agentbee\.net$/i.test(to)) return new Response('test_to must be an @agentbee.net address', { status: 400 });
-    const url = 'https://kudos.agentbee.net/agent/kc-overseas-education';
+    const { data: a, error } = await sb.from('kudos_awards_public')
+      .select('award_title, award_slug, agent_name, issuer_name')
+      .not('issuer_name', 'is', null).order('created_at', { ascending: false }).limit(1).single();
+    if (error) return new Response(error.message, { status: 500 });
+    const url = `https://kudos.agentbee.net/award/${a.award_slug}`;
     const u = encodeURIComponent(url);
     return call('POST', '/email/withTemplate', {
       From: 'AgentBee <notifications@agentbee.net>',
       To: to,
       TemplateId: ID,
       TemplateModel: {
-        agent_name: 'TEST Example Education',
-        award_title: 'Partner of the Year 2026',
-        issuing_institution: 'Example University (TEST)',
+        agent_name: `[TEST] ${a.agent_name}`,
+        award_title: a.award_title,
+        issuing_institution: a.issuer_name,
         awards_url: url,
         linkedin_url: `https://www.linkedin.com/sharing/share-offsite/?url=${u}`,
         facebook_url: `https://www.facebook.com/sharer/sharer.php?u=${u}`,
-        whatsapp_url: `https://wa.me/?text=${encodeURIComponent(`Example Education received Partner of the Year 2026 from Example University: ${url}`)}`,
+        whatsapp_url: `https://wa.me/?text=${encodeURIComponent(`${a.agent_name} received ${a.award_title} from ${a.issuer_name}: ${url}`)}`,
       },
       MessageStream: 'kudos-notifications-agents',
     });
