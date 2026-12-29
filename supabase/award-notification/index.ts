@@ -1,19 +1,10 @@
-// award-notification Edge Function (v7, aggregator issuers, 27 Oct 2026)
-// v7: names aggregator issuers (issuing_agent_id) as "<name> (agent aggregator)".
-// v6: Kudos integration + review step, 21 Oct 2026
+// award-notification Edge Function (v8, share buttons, 30 Dec 2026)
 //
 // Called by the award_notification_trigger when an award is saved. Emails the agent via
 // Postmark with a link to their award on kudos.agentbee.net.
-//
-// Changes from v4 (backup in rollback/award-notification/index.ts):
-//  - Re-reads the award from the database instead of trusting the request body, and only
-//    acts on genuine awards saved in the last 10 minutes, so the public URL can't be used
-//    to email agents with made-up details.
-//  - Respects incidents.notify_agent: false = don't email; true = email; null (the old
-//    widget) = previous behaviour, email if an address is on file.
-//  - Refreshes kudos.agentbee.net and checks the award page loads BEFORE sending, so the
-//    link in the email always works.
-//  - Links to the agent's specific award page instead of agentbee.net/kudos.
+// v8 (30 Dec 2026): passes linkedin_url, facebook_url and whatsapp_url for the template's share buttons.
+// v7: names aggregator issuers (issuing_agent_id) as "<name> (agent aggregator)".
+// Backup of v4: rollback/award-notification/index.ts in incident-report-widget.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
@@ -25,9 +16,17 @@ const BCC_ADDRESS = 'notifications@agentbee.net';
 const KUDOS_SITE = 'https://kudos.agentbee.net';
 const MAX_AGE_MS = 10 * 60 * 1000;
 
+// Caller check (15 Nov 2026): only requests carrying the x-cron-secret header (from Vault) are accepted.
+// Kill switch (SQL editor): select private.edge_auth_enforce(false);
+async function callerAllowed(req: Request): Promise<boolean> {
+  const sb = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
+  const { data, error } = await sb.rpc('edge_auth_check', { p_secret: req.headers.get('x-cron-secret') ?? '' });
+  if (error) console.error('edge_auth_check failed:', error.message);
+  return !error && data === true;
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// Ask the Kudos site to refresh, then wait until the award page actually loads.
 async function makeAwardLive(awardId: string, url: string) {
   try {
     await fetch(`${KUDOS_SITE}/api/refresh`, {
@@ -50,6 +49,8 @@ async function makeAwardLive(awardId: string, url: string) {
 }
 
 Deno.serve(async (req) => {
+  if (!(await callerAllowed(req))) return new Response('Unauthorised', { status: 401 });
+
   try {
     const payload = await req.json().catch(() => ({}));
     const { type, record } = payload ?? {};
@@ -59,7 +60,6 @@ Deno.serve(async (req) => {
 
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 
-    // Trust the database, not the request body.
     const { data: award } = await supabase
       .from('incidents')
       .select('id, agent_id, report_type, award_title, issuing_institution_id, notify_agent, created_at, reviewed_at, review_status, is_voided')
@@ -72,7 +72,6 @@ Deno.serve(async (req) => {
     if (award.review_status && award.review_status !== 'approved') {
       return new Response('Ignored: award not approved yet', { status: 200 });
     }
-    // "Newly published" = saved (or approved, for staff submissions) in the last 10 minutes.
     const publishedAt = award.reviewed_at || award.created_at;
     if (Date.now() - new Date(publishedAt).getTime() > MAX_AGE_MS) {
       return new Response('Ignored: not a newly saved award', { status: 200 });
@@ -106,8 +105,8 @@ Deno.serve(async (req) => {
     }
 
     if (!emailTarget) {
-      console.warn(`No email for agent ${agent.id} — skipping notification`);
-      return new Response('No email on file — skipped', { status: 200 });
+      console.warn(`No email for agent ${agent.id} - skipping notification`);
+      return new Response('No email on file - skipped', { status: 200 });
     }
 
     let issuingInstitution = null;
@@ -120,7 +119,6 @@ Deno.serve(async (req) => {
       issuingInstitution = inst?.name ?? null;
     }
 
-    // The agent's award page on Kudos.
     const { data: pub } = await supabase
       .from('kudos_awards_public')
       .select('award_slug, agent_name, issuer_name, issuer_type')
@@ -136,6 +134,12 @@ Deno.serve(async (req) => {
     const live = pub?.award_slug ? await makeAwardLive(award.id, awardsUrl) : false;
     if (!live) console.warn(`Award page not confirmed live before sending: ${awardsUrl}`);
 
+    const awardTitle = award.award_title ?? 'Award & Recognition';
+    const shareUrl = encodeURIComponent(awardsUrl);
+    const shareText = encodeURIComponent(
+      `${agentName} received ${awardTitle}${issuingInstitution ? ` from ${issuingInstitution}` : ''}: ${awardsUrl}`,
+    );
+
     const postmarkRes = await fetch('https://api.postmarkapp.com/email/withTemplate', {
       method: 'POST',
       headers: {
@@ -150,9 +154,12 @@ Deno.serve(async (req) => {
         TemplateId: POSTMARK_TEMPLATE_ID,
         TemplateModel: {
           agent_name: agentName,
-          award_title: award.award_title ?? 'Award & Recognition',
+          award_title: awardTitle,
           issuing_institution: issuingInstitution ?? 'AgentBee',
           awards_url: awardsUrl,
+          linkedin_url: `https://www.linkedin.com/sharing/share-offsite/?url=${shareUrl}`,
+          facebook_url: `https://www.facebook.com/sharer/sharer.php?u=${shareUrl}`,
+          whatsapp_url: `https://wa.me/?text=${shareText}`,
         },
         MessageStream: 'kudos-notifications-agents',
       }),
